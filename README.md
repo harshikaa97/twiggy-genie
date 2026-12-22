@@ -57,3 +57,54 @@ Set-Location backend
 Both commands accept `--dataset-dir PATH`. The default is relative to the repository, not the shell. Dry-run validates both complete files without opening a connection. Normal execution upserts restaurants then dishes by original ID and replaces only the incoming dishes' allergen links, in one transaction. Reruns converge without duplicate rows; absent restaurants and dishes are not deleted. The verifier compares every stored catalogue field and relationship to the source in a consistent database snapshot. Extra records are preserved by the seed but reported as differences; verification exits nonzero on differences or errors.
 
 The v1 JSON contains **120 restaurants**, 20 each across six cities; **9** are closed. Of **3,000 dishes**, 2,032 are veg, 193 egg, 775 nonveg, and 768 are Jain-friendly. There are **3,133** distinct dish–allergen links and **875** dishes with explicit empty arrays. Empty means no known allergens in this synthetic catalogue; missing or null is invalid. Availability comes from `is_open`, not the hours string. Descriptions are stored verbatim as untrusted text and must not enter agent context.
+
+## D1.4 authentication and profiles
+
+| Endpoint | Authentication | Result |
+| --- | --- | --- |
+| POST /api/auth/signup | Public | 201; access_token and token_type |
+| POST /api/auth/login | Public | 200; access_token and token_type |
+| GET /api/auth/me | Bearer | Own UUID and normalized email |
+| GET /api/profile | Bearer | Current profile |
+| PATCH /api/profile | Bearer | Updated profile; omitted fields are unchanged |
+| POST /api/eval/token | Public | 200; exactly `{"token":"..."}` for a new evaluation user |
+
+Supported diets: veg, jain, eggetarian, nonveg. Cities: Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune. City, email, diet and allergens ignore surrounding whitespace and case. Supply an explicit allergen array (empty is valid). Canonical values: dairy, egg, gluten, peanut, shellfish, soy, tree_nut. Aliases: peanuts → peanut; tree nuts/tree_nuts → tree_nut; milk → dairy; eggs → egg; soya → soy. Duplicates collapse; unknown values return 422. Signup passwords are 8–128 characters. Budget is non-negative INR with at most two decimals. Send both coordinates together, including when clearing them. See [architecture](./ARCHITECTURE.md) for evaluation location defaults.
+
+Configure DATABASE_URL for a migrated PostgreSQL instance. Supply a private randomly generated JWT_SECRET_KEY (at least 32 bytes), JWT_ALGORITHM=HS256 and ACCESS_TOKEN_EXPIRE_MINUTES (default 30). Use the same signing settings across workers. Never commit the key or print tokens.
+
+### Manual smoke test (PowerShell)
+
+These requests create two persistent accounts. Use a disposable migrated database. From the repository root, start the server in the first terminal (the generated key is process-local to this smoke test):
+
+```powershell
+Set-Location backend
+$env:JWT_SECRET_KEY = & ..\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))"
+..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In a second PowerShell terminal:
+
+```powershell
+$api = 'http://127.0.0.1:8000/api'
+$json = @{ ContentType = 'application/json' }
+$creds = @{email="smoke-$([guid]::NewGuid())@example.com"; password=[guid]::NewGuid().ToString()}
+$signup = $creds + @{name='Smoke'; city='Pune'; diet='jain'; allergens=@('milk')}
+$issued = Invoke-RestMethod @json -Method Post -Uri "$api/auth/signup" -Body ($signup | ConvertTo-Json)
+$login = Invoke-RestMethod @json -Method Post -Uri "$api/auth/login" -Body ($creds | ConvertTo-Json)
+$headers = @{Authorization="Bearer $($login.access_token)"}
+Invoke-RestMethod -Headers $headers -Uri "$api/auth/me"
+Invoke-RestMethod @json -Method Patch -Headers $headers -Uri "$api/profile" -Body '{"default_budget":450}'
+$evaluation = Invoke-RestMethod @json -Method Post -Uri "$api/eval/token" -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+Invoke-RestMethod -Headers @{Authorization="Bearer $($evaluation.token)"} -Uri "$api/profile"
+```
+
+Backend checks (from the repository root; no Neon connection required):
+
+```powershell
+Set-Location backend
+..\.venv\Scripts\python.exe -m pytest -q
+..\.venv\Scripts\ruff.exe check .
+..\.venv\Scripts\ruff.exe format --check .
+..\.venv\Scripts\python.exe -m pip check
+```

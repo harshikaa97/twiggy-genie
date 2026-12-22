@@ -22,4 +22,8 @@ def get_engine() -> Engine:
 
 def get_session() -> Iterator[Session]:
     with Session(get_engine()) as session:
-        yield session
+        try:
+            yield session
+        except Exception:
+            session.rollback()
+            raise

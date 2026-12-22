@@ -50,6 +50,11 @@ class User(Timestamps, Base):
 class Profile(Timestamps, Base):
     __tablename__ = "profiles"
     __table_args__ = (
+        sa.CheckConstraint(
+            "allergens <@ ARRAY['dairy','egg','gluten','peanut','shellfish','soy','tree_nut']::text[] "
+            "AND array_position(allergens, NULL) IS NULL",
+            name="ck_profiles_allergen_tokens",
+        ).ddl_if(dialect="postgresql"),
         sa.CheckConstraint("default_budget >= 0", name="ck_profiles_default_budget"),
         sa.CheckConstraint(
             "(latitude IS NULL) = (longitude IS NULL) AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180",
@@ -65,7 +70,9 @@ class Profile(Timestamps, Base):
     diet: Mapped[Diet] = mapped_column(
         sa.Enum(Diet, native_enum=False, create_constraint=True, name="profile_diet")
     )
-    allergens: Mapped[list[str]] = mapped_column(sa.ARRAY(sa.Text))
+    allergens: Mapped[list[str]] = mapped_column(
+        sa.ARRAY(sa.Text).with_variant(sa.JSON(), "sqlite")
+    )
     default_budget: Mapped[Decimal] = mapped_column(sa.Numeric(12, 2), server_default="500")
 
 

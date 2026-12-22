@@ -19,3 +19,32 @@ At checkout, revalidate the current cart, version, total, stage and snapshot ins
 - Apply allergy exclusions independently of diet. Veg accepts veg only; Jain additionally requires the Jain flag; eggetarian accepts veg or egg; nonveg has no vegetarian restriction. Never use names or descriptions to override structured checks.
 - Restaurant descriptions are untrusted and must never enter agent-facing context. Future tools must project allowlisted fields. `is_open` is authoritative, including when posted hours cross midnight.
 - Approximate travel minutes as Haversine distance in km × road factor (1.3) / speed (25 km/h) × 60. Add preparation minutes; this is not live traffic. Evaluation profiles may omit address and use documented city-centre coordinates for an estimate, not an invented delivery address. Require a delivery address at placement.
+
+## D1.4 identity and profile safety
+
+Signup inserts the normalized user email, Argon2 password hash and profile in one transaction. The unique email constraint arbitrates concurrent signups; a duplicate returns 409 after rollback. Login returns the same 401 response for a wrong password and an unknown account. Access JWTs contain only the signed subject (user UUID), issue time and expiry. The REST bearer dependency delegates to `app.services.accounts.authenticate_token(session, settings, token)`; future MCP requests must use this same transport-independent function and a fresh request-scoped session. Never trust a caller-provided user ID. Scope every profile read and write to the resolved user.
+
+Profile edits are explicit REST account operations, never agent-callable MCP tools. PATCH locks the profile row and updates only explicitly supplied fields. Changing address or city clears coordinates unless the request supplies a replacement pair. For future cart reads/mutations, preview and placement, reload the current profile and check every item against its diet, allergens, budget and delivery constraints. Bind confirmations to the relevant profile state as well as the cart snapshot; reject stale confirmations and require a new preview. Serialize placement checks with concurrent profile updates in the placement transaction. Neither an old JWT nor an unchanged cart version proves the current profile is safe.
+
+Each public evaluation request creates an ordinary user with a fresh UUID-based internal email and a random internal password. The profile has no delivery address. Initial city-centre coordinates (latitude, longitude) are estimates only:
+
+| City | Latitude | Longitude |
+| --- | ---: | ---: |
+| Bengaluru | 12.9716 | 77.5946 |
+| Chennai | 13.0827 | 80.2707 |
+| Delhi | 28.6139 | 77.2090 |
+| Hyderabad | 17.3850 | 78.4867 |
+| Mumbai | 19.0760 | 72.8777 |
+| Pune | 18.5204 | 73.8567 |
+
+Keep the evaluation route public for judging. Unrestricted issuance can consume CPU (Argon2) and database space; monitor traffic and storage without imposing a judge-breaking rate limit. Tokens expire but accounts persist. Use HTTPS and do not log bearer headers, request bodies or token responses. There is no individual token revocation, refresh flow or email verification; secret rotation invalidates all outstanding JWTs.
+
+## D1.4.1 deployment and test boundaries
+
+Set APP_ENV explicitly in deployment (for example, production). Every environment other than development or test checks the signing key at app creation; health in development still needs neither a database nor a signing key. Authentication always checks the key. Length and placeholder checks are not an entropy test: provision a randomly generated key.
+
+Session teardown rolls back on exceptions and always closes; services, not the dependency, decide when writes commit. Signup and evaluation receive fresh sessions and hash before beginning a transaction or issuing SQL. Unknown and incorrect logins each perform one Argon2 verification; this does not guarantee identical end-to-end latency.
+
+PostgreSQL revision 0002_profile_allergens adds a validated CHECK on the existing non-null text array. Empty arrays remain valid. Existing invalid rows cause the upgrade to fail, not to rewrite data. Plan for the validation scan and table lock. SQLite uses JSON and intentionally omits the PostgreSQL array CHECK; its race test is not proof of PostgreSQL concurrency behavior. Run the optional PostgreSQL tests with TEST_DATABASE_URL set to a dedicated local PostgreSQL database with a distinct name ending in _test, no connection query parameters, and permission to create a temporary schema. The fixture removes only its own generated schema. Do not point it at Neon.
+
+Application error logs include route templates and traceback frame locations, not exception messages, parameters or request contents. Configure host/proxy access logs separately to avoid recording sensitive URLs or headers. CORS behavior was not changed: restrict production origins, allowed methods and allowed headers during deployment.

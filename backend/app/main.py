@@ -3,12 +3,16 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.accounts import router as accounts_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import install_handlers
+from app.core.security import signing_key
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    if settings.app_env.strip().lower() not in {"development", "test"}:
+        signing_key(settings)
     logging.getLogger("twiggy").setLevel(settings.log_level)
     app = FastAPI(title="Twiggy Genie")
     app.add_middleware(
@@ -18,6 +22,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     install_handlers(app)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.include_router(accounts_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:
