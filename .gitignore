@@ -151,6 +151,12 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+/dataset/*.json
+/dataset/*.csv
 .envrc
 .venv
 env/
