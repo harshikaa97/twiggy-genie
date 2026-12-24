@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     jwt_algorithm: Literal["HS256"] = "HS256"
     access_token_expire_minutes: int = Field(default=30, gt=0)
     cors_origins: list[str] = []
+    evaluation_tokens_enabled: bool = True
     confirmation_ttl_seconds: int = Field(default=300, gt=0)
     default_budget: Decimal = Field(default=Decimal("500"), ge=0)
     delivery_speed_kmph: float = Field(default=25, gt=0, allow_inf_nan=False)
@@ -32,4 +33,16 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    if settings.app_env.strip().lower() not in {"development", "test"}:
+        validate_production_settings(settings)
+    return settings
+
+
+def validate_production_settings(settings: Settings) -> None:
+    """Fail startup for deployment settings that would be unsafe or ambiguous."""
+    database = settings.database_url.get_secret_value().strip()
+    if database == "postgresql+psycopg://localhost/twiggy_genie":
+        raise ValueError("DATABASE_URL must be explicitly configured outside development/test")
+    if not settings.cors_origins:
+        raise ValueError("CORS_ORIGINS must contain at least one explicit origin in production")

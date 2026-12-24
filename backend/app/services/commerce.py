@@ -332,7 +332,7 @@ def update_cart_item(session: Session, user_id: UUID, item_id: UUID, quantity: i
             detail={"error": {"code": qv[0].code.value, "message": qv[0].message}},
         )
 
-    cart = active_cart(session, user_id)
+    cart = active_cart(session, user_id, lock=True)
     if cart is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail={"error": {"code": "CART_NOT_FOUND"}}

@@ -200,3 +200,73 @@ Authenticated endpoints:
 - `GET /api/orders/{order_id}/tracking`
 
 Tracking responses include `order_id`, `status`/`current_status`, `placed_at`, `estimated_delivery_at`, `status_timeline`, `completed_stages`, `remaining_stages`, `is_terminal` and a simulated-tracking indication. Orders are user-scoped; inaccessible orders return 404. Confirmation tokens are never exposed.
+
+## D1.9 production deployment preparation
+
+### Discovered deployment model
+
+The repository has no Compose file, platform manifest or previously selected hosting provider. The backend is a single synchronous FastAPI process using SQLAlchemy/psycopg against PostgreSQL. Alembic owns schema changes; application startup does not create or migrate tables. The included [Dockerfile](./Dockerfile) is provider-neutral and the image listens on `0.0.0.0` using the hosting platform's `PORT` (default `8000`).
+
+### Required production configuration
+
+Set these environment variables in the hosting platform's secret/configuration store; do not commit a `.env` file or print their values:
+
+- `APP_ENV=production`
+- `DATABASE_URL` — PostgreSQL URL using `postgresql://` or `postgresql+psycopg://`; the development localhost default is rejected outside development/test.
+- `JWT_SECRET_KEY` — random secret of at least 32 bytes; use the same value for all workers.
+- `JWT_ALGORITHM=HS256`
+- `ACCESS_TOKEN_EXPIRE_MINUTES` — positive integer.
+- `CORS_ORIGINS` — explicit JSON list of trusted browser origins, for example `["https://app.example.com"]`; production rejects an empty list.
+- `EVALUATION_TOKENS_ENABLED=true` for competition judging, or `false` to disable the public evaluation-token route.
+- `CONFIRMATION_TTL_SECONDS` — positive integer.
+- `DEFAULT_BUDGET`, `DELIVERY_SPEED_KMPH`, `DELIVERY_ROAD_FACTOR`.
+- `ORDER_SIMULATION_INTERVAL_SECONDS` and `ORDER_SIMULATION_DEMO_MODE` / `ORDER_SIMULATION_FAST_DEMO`.
+
+The health endpoint is `GET /health`. It is a liveness check and does not verify database readiness. Application and SQL errors do not log credentials, request bodies, tokens, SQL parameters or exception messages. Use HTTPS and configure the host/proxy access-log policy separately.
+
+### Production startup and migrations
+
+Container startup command:
+
+```text
+uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --no-access-log
+```
+
+PowerShell migration command (run only after approving the target database):
+
+```powershell
+$env:DATABASE_URL = '<PostgreSQL URL>'; Set-Location backend
+..\.venv\Scripts\python.exe -m alembic upgrade head
+..\.venv\Scripts\python.exe -m alembic heads
+..\.venv\Scripts\python.exe -m alembic current
+```
+
+The catalogue is repeatable and transactional. It upserts by source IDs, replaces allergen links only for incoming dishes, preserves records absent from the source, and never deletes profiles, carts or orders. Validate first and seed only after approving the target:
+
+```powershell
+Set-Location backend
+..\.venv\Scripts\python.exe -m scripts.seed_catalogue --dry-run
+..\.venv\Scripts\python.exe -m scripts.seed_catalogue
+..\.venv\Scripts\python.exe -m scripts.verify_catalogue
+```
+
+### Deployment smoke test
+
+Use an isolated test user and a disposable migrated database. Keep output limited to status codes and non-sensitive response fields. `GET /health`, evaluation-token/authentication, profile retrieval, restaurant discovery and menu retrieval are read-only. Signup/evaluation-token creation, cart mutation, preview, confirmation and order placement create persistent records; order retrieval/tracking and replay rejection are reads.
+
+Exercise this sequence: `GET /health`; create an isolated account (or one evaluation token); `GET /api/profile`; `GET /api/restaurants`; `GET /api/restaurants/{restaurant_id}/menu`; `POST /api/cart/items` with a compatible dish; `GET /api/cart`; `POST /api/orders/preview`; `POST /api/orders/confirm`; `POST /api/orders`; `GET /api/orders`; `GET /api/orders/{order_id}`; `GET /api/orders/{order_id}/tracking`; repeat placement with the same confirmation token and verify `404`/`409`. Never echo the bearer token, password, confirmation token or full response body to logs.
+
+### PostgreSQL integration tests
+
+The seven skipped tests are the five commerce tests in `tests/test_commerce_extra.py` and the two foundation tests in `tests/test_postgresql_accounts.py`. The commerce tests currently verify only that the dedicated PostgreSQL fixture is available; their bodies are placeholders (`assert True`), so concurrency guarantees are **not** established by them. The account tests are executable. No dedicated PostgreSQL instance was available during this preparation. Later, create a local database whose name ends in `_test`, never reuse `DATABASE_URL`, and run:
+
+```powershell
+$env:TEST_DATABASE_URL = 'postgresql+psycopg://localhost/twiggy_genie_test'; Set-Location backend
+..\.venv\Scripts\python.exe -m pytest -q tests/test_postgresql_accounts.py tests/test_commerce_extra.py -rs
+```
+
+The fixtures reject non-local URLs, query parameters, production database names and any database equal to `DATABASE_URL`. Runtime PostgreSQL migration verification is pending until such a disposable database is available.
+
+### Rollback and limitations
+
+Before deployment, record the current migration head and image version. Roll back application images first when compatible; do not downgrade migrations automatically. A schema downgrade must be reviewed against retained orders and catalogue data. Fulfilment/tracking and delivery estimates remain deterministic simulations, evaluation accounts persist, there is no token revocation/refresh flow, health is not readiness, and no payment, restaurant or delivery provider is integrated. Future MCP tools should authenticate through the same bearer identity path and call the transport-independent services; MCP is not implemented in D1.9.

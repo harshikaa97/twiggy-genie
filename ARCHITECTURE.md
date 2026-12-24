@@ -153,3 +153,17 @@ with a request-scoped session and resolved user identity.
 - Fulfilment and tracking are simulated and are not live delivery data.
 - Delivery estimates are deterministic approximations, not guarantees.
 - Cancelled orders are not implemented as a user action in this milestone.
+
+## D1.9 deployment boundary
+
+Deployment is intentionally provider-neutral. The repository contains a minimal [Dockerfile](./Dockerfile) for the backend runtime and no Compose file or provider-specific infrastructure. The image installs only `backend/requirements.txt`, uses `/app/backend`, binds Uvicorn to `0.0.0.0`, honors `PORT`, and disables access logging. Migrations and catalogue seeding are explicit release/operator actions; startup never creates tables or mutates catalogue data.
+
+Production must set `APP_ENV=production`, an explicit PostgreSQL `DATABASE_URL`, a random `JWT_SECRET_KEY` of at least 32 bytes, explicit `CORS_ORIGINS`, and the documented authentication, evaluation-token, confirmation, delivery and simulation settings. The settings loader rejects the development localhost database default and empty production CORS configuration. `EVALUATION_TOKENS_ENABLED` defaults to true for competition judging and can disable the public evaluation route without affecting normal signup/login.
+
+The `GET /health` endpoint is liveness-only and does not open a database connection. Run `alembic upgrade head` as a controlled release step, then run `scripts.seed_catalogue` only after validating the dataset and target. Seeding uses PostgreSQL upserts and one transaction, replaces allergen links only for incoming dishes, preserves absent catalogue rows, and does not delete users, profiles, carts or orders. Keep `DATABASE_URL` and `TEST_DATABASE_URL` distinct; never point PostgreSQL integration tests at Neon or another shared database.
+
+The seven PostgreSQL-gated tests are opt-in. The two account tests are executable. The five commerce tests currently contain fixture setup plus placeholder assertions and therefore do not prove concurrent placement/cart/profile guarantees. A future milestone must replace those assertions with real multi-connection tests before claiming those guarantees. No disposable PostgreSQL server was available during D1.9, so live migration and PostgreSQL integration verification remain pending.
+
+For smoke testing, use an isolated user and verify health, authentication/evaluation token, profile, discovery, menu, compatible cart mutation, cart retrieval, preview, explicit confirmation, placement, order retrieval, tracking and confirmation replay rejection. Creation of the account, cart, preview, confirmation and order is persistent; health and GET operations are read-only. Do not log credentials, bearer/confirmation tokens, request bodies or SQL parameters.
+
+Future MCP transports must reuse the authenticated user resolution and the existing transport-independent account, discovery, commerce and tracking services with request-scoped sessions. MCP and Genie are outside D1.9.

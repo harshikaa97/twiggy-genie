@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Cart, CartItem, Dish, Restaurant
@@ -16,9 +17,18 @@ def active_cart(session: Session, user_id: UUID, *, lock: bool = False) -> Cart 
 def get_or_create_active_cart(session: Session, user_id: UUID) -> Cart:
     cart = active_cart(session, user_id)
     if cart is None:
-        cart = Cart(user_id=user_id, status="active", version=1)
-        session.add(cart)
-        session.flush()
+        candidate = Cart(user_id=user_id, status="active", version=1)
+        try:
+            # Let the partial unique index arbitrate concurrent creators while
+            # preserving the caller's transaction after a losing insert.
+            with session.begin_nested():
+                session.add(candidate)
+                session.flush()
+            cart = candidate
+        except IntegrityError:
+            cart = active_cart(session, user_id)
+            if cart is None:
+                raise
     return cart
 
 
