@@ -58,6 +58,16 @@ def test_settings(monkeypatch, tmp_path):
             ["https://json.example.com", "http://localhost:3000"],
         ),
         (" https://single.example.com ", ["https://single.example.com"]),
+        ('"https://quoted.example.com"', ["https://quoted.example.com"]),
+        ("'https://quoted.example.com'", ["https://quoted.example.com"]),
+        (
+            "'https://one.example.com, https://two.example.com'",
+            ["https://one.example.com", "https://two.example.com"],
+        ),
+        (
+            "'[\"https://json.example.com\"]'",
+            ["https://json.example.com"],
+        ),
         (
             "https://one.example.com, http://two.example.com",
             ["https://one.example.com", "http://two.example.com"],
@@ -74,7 +84,8 @@ def test_cors_origins_supported_formats(raw, expected):
     [
         '["https://example.com",]',
         '["https://example.com", 1]',
-        '"https://example.com"',
+        '"https://example.com',
+        "'https://example.com\"",
         "ftp://example.com",
         "https://example.com/path",
         "https://",

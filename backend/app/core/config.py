@@ -43,6 +43,12 @@ class Settings(BaseSettings):
             text = value.strip()
             if not text:
                 return []
+            if text[0] in {'"', "'"} or text[-1] in {'"', "'"}:
+                if len(text) < 2 or text[0] != text[-1]:
+                    raise ValueError("CORS_ORIGINS contains unmatched quotation marks")
+                text = text[1:-1].strip()
+                if not text:
+                    return []
             if text.startswith("["):
                 try:
                     raw_origins = json.loads(text)
