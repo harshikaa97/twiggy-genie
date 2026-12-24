@@ -158,3 +158,21 @@ Ownership checks accept only the authenticated user identity, return generic non
 ### Browsing versus ordering
 
 Closed restaurants may be browsed but cannot receive new cart items or orders. `is_open` is the only availability authority; `open_hours` is never parsed into conflicting availability. Browsing and ordering still require the profile city.
+
+## D1.7 commerce engine
+
+Authenticated commerce endpoints (all require bearer token):
+
+- GET /api/cart — current active cart
+- POST /api/cart/items — add item {dish_id, quantity}
+- PATCH /api/cart/items/{item_id} — update quantity {quantity}
+- DELETE /api/cart/items/{item_id} — remove item
+- DELETE /api/cart — clear cart
+- PUT /api/cart/budget — set hard budget {hard_budget: Decimal|null}
+- POST /api/orders/preview — generate checkout preview
+- POST /api/orders/confirm — confirm {preview_id, stage, confirmed}
+- POST /api/orders — place order {confirmation_token}
+- GET /api/orders — order history (page, page_size)
+- GET /api/orders/{order_id} — order details
+
+Cart and order state is user-scoped. Hard budgets persist on the active cart. Confirmation stages: ordinary for totals <= INR 2000.00; high_value additionally required for totals strictly above INR 2000.00. Placement consumes the confirmation atomically and is serialized against cart/profile mutations.

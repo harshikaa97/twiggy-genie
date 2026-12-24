@@ -144,6 +144,7 @@ class Cart(Timestamps, Base):
             "user_id",
             unique=True,
             postgresql_where=sa.text("status = 'active'"),
+            sqlite_where=sa.text("status = 'active'"),
         ),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -151,6 +152,7 @@ class Cart(Timestamps, Base):
     restaurant_id: Mapped[str | None] = mapped_column(sa.ForeignKey("restaurants.id"))
     version: Mapped[int] = mapped_column(server_default="1")
     status: Mapped[str] = mapped_column(server_default="active")
+    hard_budget: Mapped[Decimal | None] = mapped_column(sa.Numeric(12, 2), nullable=True)
 
 
 class CartItem(Base):
@@ -181,6 +183,9 @@ class OrderConfirmation(Base):
     cart_total: Mapped[Decimal] = mapped_column(sa.Numeric(12, 2))
     cart_snapshot_hash: Mapped[str]
     confirmation_stage: Mapped[str]
+    preview_id: Mapped[UUID | None] = mapped_column(
+        sa.ForeignKey("order_previews.id"), nullable=True
+    )
     expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
@@ -217,6 +222,29 @@ class Order(Timestamps, Base):
         sa.DateTime(timezone=True), server_default=sa.func.now()
     )
     cancelled_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+
+
+class OrderPreview(
+    Base,
+):
+    __tablename__ = "order_previews"
+    __table_args__ = (sa.CheckConstraint("total >= 0", name="ck_order_previews_total"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(sa.ForeignKey("users.id"))
+    cart_id: Mapped[UUID] = mapped_column(sa.ForeignKey("carts.id"))
+    cart_version: Mapped[int] = mapped_column(server_default="1")
+    cart_snapshot_hash: Mapped[str]
+    subtotal: Mapped[Decimal] = mapped_column(sa.Numeric(12, 2))
+    total: Mapped[Decimal] = mapped_column(sa.Numeric(12, 2))
+    estimated_delivery_minutes: Mapped[int] = mapped_column(server_default="0")
+    required_confirmation_stages: Mapped[str] = mapped_column(
+        sa.String(64)
+    )  # JSON string: ["ordinary", "high_value"]
+    expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), server_default=sa.func.now()
+    )
 
 
 class OrderItem(Base):

@@ -48,7 +48,7 @@ def test_settings(monkeypatch, tmp_path):
 
 def test_types_and_relationships():
     tables = Base.metadata.tables
-    assert len(tables) == 10
+    assert len(tables) == 11
     assert {x.value for x in Diet} == {"veg", "jain", "nonveg", "eggetarian"}
     assert {x.value for x in VegType} == {"veg", "egg", "nonveg"}
     assert User(email=" EXAMPLE@Example.COM ").email == "example@example.com"
@@ -89,7 +89,7 @@ def test_postgres_revision_offline(monkeypatch):
             "default_budget >= 0",
         ]:
             assert constraint in sql
-        command.downgrade(config, "0001_foundation:base", sql=True)
+        command.downgrade(config, "head:base", sql=True)
         for table in Base.metadata.tables:
             assert f"DROP TABLE {table};" in out.getvalue()
     finally:

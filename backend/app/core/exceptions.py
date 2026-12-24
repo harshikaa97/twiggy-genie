@@ -8,10 +8,51 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
 from app.core.security import Unauthorized
+from app.guardrails.schemas import GuardrailBlocked
 from app.services.accounts import DuplicateEmail, ProfileNotFound, UnsupportedCity
 
 
 def install_handlers(app: FastAPI) -> None:
+    @app.exception_handler(GuardrailBlocked)
+    async def guardrail_blocked(request: Request, exc: GuardrailBlocked):
+        codes = [v.code.value for v in exc.result.blocking]
+        code = codes[0] if codes else "guardrail_blocked"
+        conflict_codes = {
+            "CART_EMPTY",
+            "MIXED_RESTAURANT_CART",
+            "RESTAURANT_CLOSED",
+            "CITY_MISMATCH",
+            "CONFIRMATION_REQUIRED",
+            "CONFIRMATION_EXPIRED",
+            "CONFIRMATION_ALREADY_USED",
+            "CONFIRMATION_STALE",
+            "CONFIRMATION_SNAPSHOT_MISMATCH",
+            "CONFIRMATION_TOTAL_MISMATCH",
+            "ADDITIONAL_CONFIRMATION_REQUIRED",
+            "CART_NOT_FOUND",
+            "CONFIRMATION_NOT_FOUND",
+        }
+        status_code = 409 if code in conflict_codes else 422
+        return JSONResponse(
+            {
+                "error": {
+                    "code": code,
+                    "violations": [
+                        {
+                            "code": v.code.value,
+                            "severity": v.severity.value,
+                            "message": v.message,
+                            "entity_type": v.entity_type,
+                            "entity_id": v.entity_id,
+                            "details": v.details,
+                        }
+                        for v in exc.result.violations
+                    ],
+                }
+            },
+            status_code=status_code,
+        )
+
     @app.exception_handler(Unauthorized)
     async def unauthorized(request: Request, exc: Unauthorized):
         return JSONResponse(

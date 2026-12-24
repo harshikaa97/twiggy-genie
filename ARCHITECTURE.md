@@ -86,3 +86,7 @@ Canonical tokens are the seven stored tokens. `app.guardrails.allergens` owns th
 ### D1.7 enforcement points and limitations
 
 D1.6 implements reusable validation only. D1.7 must enforce the same guardrails inside cart mutation, order preview, placement and future MCP tool boundaries using the authenticated user. It must persist or carry explicit hard budgets, reload the current profile in the placement transaction, recompute prices and totals server-side, enforce ordinary versus high-value confirmation stages, consume the winning confirmation atomically, and serialize against profile or cart changes. Unique order links remain the final duplicate guard. D1.6 does not provide cart or order APIs, persistence, token issuance, consumption, transaction locking, replay protection or concurrency guarantees.
+
+## D1.7 commerce engine
+
+Cart state is user-scoped with a partial unique index on active carts. Hard budgets persist on the carts table. Checkout previews are stored in order_previews with snapshot hash, total and required stages. Confirmations are stored in order_confirmations with preview linkage. Order placement consumes the confirmation atomically and marks the cart ordered; unique constraints on cart_id and confirmation_id prevent duplicate orders. Placement locks the profile and cart rows for serialization. Order items retain immutable dish name and unit price snapshots. Money uses Decimal throughout.
