@@ -23,8 +23,8 @@ class Settings(BaseSettings):
     cors_origins: list[str] = []
     confirmation_ttl_seconds: int = Field(default=300, gt=0)
     default_budget: Decimal = Field(default=Decimal("500"), ge=0)
-    delivery_speed_kmph: float = Field(default=25, gt=0)
-    delivery_road_factor: float = Field(default=1.3, ge=1)
+    delivery_speed_kmph: float = Field(default=25, gt=0, allow_inf_nan=False)
+    delivery_road_factor: float = Field(default=1.3, ge=1, allow_inf_nan=False)
     order_simulation_interval_seconds: int = Field(default=30, gt=0)
 
 
