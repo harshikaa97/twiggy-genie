@@ -5,6 +5,7 @@ from uuid import uuid4
 import jwt
 import pytest
 import sqlalchemy as sa
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
@@ -333,3 +334,49 @@ def test_safe_exception_logging(caplog):
         "POST /failure/{item}" in logged and "in failure" in logged and "StatementError" in logged
     )
     assert "private-" not in logged
+
+
+def test_unknown_http_exception_is_sanitized(api):
+    client, _, _ = api
+
+    @client.app.get("/test/unknown-http-error")
+    def unknown_http_error():
+        raise HTTPException(
+            status_code=418,
+            detail={
+                "error": {"code": "private_code", "message": "password=do-not-expose"},
+                "sql": "SELECT secret FROM users",
+            },
+        )
+
+    response = client.get("/test/unknown-http-error")
+    assert response.status_code == 418
+    assert response.json() == {"error": {"code": "http_error", "status": 418}}
+    assert "password" not in response.text and "SELECT" not in response.text
+
+
+def test_approved_http_error_uses_fixed_safe_message(api):
+    client, _, _ = api
+
+    @client.app.get("/test/malicious-domain-error")
+    def malicious_domain_error():
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": {
+                    "code": "BUDGET_EXCEEDED",
+                    "message": "password=do-not-expose",
+                    "details": {"sql": "SELECT secret"},
+                }
+            },
+        )
+
+    response = client.get("/test/malicious-domain-error")
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "BUDGET_EXCEEDED",
+            "message": "Cart total exceeds hard budget.",
+        }
+    }
+    assert "password" not in response.text and "SELECT" not in response.text

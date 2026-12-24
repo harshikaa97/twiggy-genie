@@ -11,6 +11,44 @@ from app.core.security import Unauthorized
 from app.guardrails.schemas import GuardrailBlocked
 from app.services.accounts import DuplicateEmail, ProfileNotFound, UnsupportedCity
 
+# Only these application-owned codes may cross the generic HTTPException
+# boundary. Messages are fixed here so an arbitrary ``detail`` value can never
+# expose credentials, SQL, paths, tokens or exception text.
+APPROVED_HTTP_ERRORS = {
+    "ALLERGEN_CONFLICT": "Dish conflicts with the profile allergen restrictions.",
+    "BUDGET_EXCEEDED": "Cart total exceeds hard budget.",
+    "CART_EMPTY": "Cart is empty.",
+    "CART_NOT_FOUND": "Cart not found.",
+    "CONFIRMATION_ALREADY_USED": "Confirmation already used.",
+    "CONFIRMATION_EXPIRED": "Confirmation expired.",
+    "CONFIRMATION_NOT_FOUND": "Confirmation not found.",
+    "CONFIRMATION_REQUIRED": "Confirmation required.",
+    "CONFIRMATION_SNAPSHOT_MISMATCH": "Cart snapshot changed.",
+    "CONFIRMATION_STALE": "Cart version changed.",
+    "CONFIRMATION_TOTAL_MISMATCH": "Cart total changed.",
+    "ADDITIONAL_CONFIRMATION_REQUIRED": "High-value confirmation required.",
+    "MIXED_RESTAURANT_CART": "Cart already contains items from another restaurant.",
+    "RESTAURANT_CLOSED": "Restaurant is closed.",
+    "CITY_MISMATCH": "Restaurant is outside the profile city.",
+    "DISH_RESTAURANT_MISMATCH": "Dish does not belong to the selected restaurant.",
+    "DIET_VIOLATION": "Dish conflicts with the profile diet.",
+    "INVALID_AMOUNT": "Cart amount is invalid.",
+    "INVALID_DIETARY_DATA": "Dietary data is invalid.",
+    "INVALID_QUANTITY": "Quantity must be between 1 and 50.",
+    "UNKNOWN_ALLERGEN_DATA": "Allergen data is invalid.",
+    "RESOURCE_NOT_FOUND": "Resource not found.",
+    "dish_not_found": "Dish not found.",
+    "restaurant_not_found": "Restaurant not found.",
+    "profile_not_found": "Profile not found.",
+    "user_not_found": "User not found.",
+    "cart_item_not_found": "Cart item not found.",
+    "order_not_found": "Order not found.",
+    "preview_not_found": "Preview not found.",
+    "confirmation_not_confirmed": "Confirmation was not accepted.",
+    "invalid_stage": "Invalid confirmation stage.",
+    "resource_not_found": "Resource not found.",
+}
+
 
 def install_handlers(app: FastAPI) -> None:
     @app.exception_handler(GuardrailBlocked)
@@ -75,6 +113,20 @@ def install_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
+        detail = exc.detail if isinstance(exc.detail, dict) else None
+        domain_error = detail.get("error") if detail else None
+        code = domain_error.get("code") if isinstance(domain_error, dict) else None
+        if isinstance(code, str) and code in APPROVED_HTTP_ERRORS:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": code,
+                        "message": APPROVED_HTTP_ERRORS[code],
+                    }
+                },
+                status_code=exc.status_code,
+                headers=exc.headers,
+            )
         return JSONResponse(
             {"error": {"code": "http_error", "status": exc.status_code}},
             status_code=exc.status_code,

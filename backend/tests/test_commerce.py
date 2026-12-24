@@ -1,5 +1,6 @@
 import secrets
-from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -408,7 +409,8 @@ def test_hard_budget_blocks(client):
     c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 2})
     c.put("/api/cart/budget", headers=h, json={"hard_budget": "150.00"})
     r = c.post("/api/orders/preview", headers=h)
-    assert r.status_code in (409, 422)
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "BUDGET_EXCEEDED"
 
 
 def test_hard_budget_exact_equality(client):
@@ -483,6 +485,59 @@ def test_preview_does_not_create_order(client):
     assert r.json()["total"] == 0
 
 
+def test_preview_after_cart_mutation_sequence(client):
+    c, engine, _ = client
+    token = seed(c, engine)
+    h = bearer(token)
+    added = c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 3})
+    item_id = added.json()["items"][0]["item_id"]
+
+    rejected = c.patch(f"/api/cart/items/{item_id}", headers=h, json={"quantity": 0})
+    assert rejected.status_code == 422
+    assert c.patch(f"/api/cart/items/{item_id}", headers=h, json={"quantity": 2}).status_code == 200
+    assert c.delete(f"/api/cart/items/{item_id}", headers=h).status_code == 200
+    assert c.put("/api/cart/budget", headers=h, json={"hard_budget": "500.00"}).status_code == 200
+    readded = c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 1})
+    assert readded.status_code == 201
+
+    preview = c.post("/api/orders/preview", headers=h)
+    assert preview.status_code == 200
+    assert preview.json()["total"] == "100.00"
+    with Session(engine) as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(OrderPreview)) == 1
+
+
+def test_repeated_preview_creation_is_safe(client):
+    c, engine, _ = client
+    token = seed(c, engine)
+    h = bearer(token)
+    c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 1})
+    first = c.post("/api/orders/preview", headers=h)
+    second = c.post("/api/orders/preview", headers=h)
+    assert first.status_code == second.status_code == 200
+    assert first.json()["preview_id"] != second.json()["preview_id"]
+    with Session(engine) as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(OrderPreview)) == 2
+
+
+def test_rejected_preview_does_not_change_state(client):
+    c, engine, _ = client
+    token = seed(c, engine)
+    h = bearer(token)
+    cart_response = c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 2})
+    cart_id = cart_response.json()["cart_id"]
+    version = cart_response.json()["version"]
+    c.put("/api/cart/budget", headers=h, json={"hard_budget": "150.00"})
+    rejected = c.post("/api/orders/preview", headers=h)
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "BUDGET_EXCEEDED"
+    cart = c.get("/api/cart", headers=h).json()
+    assert cart["cart_id"] == cart_id and cart["version"] > version
+    assert cart["items"][0]["quantity"] == 2
+    with Session(engine) as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(OrderPreview)) == 0
+
+
 # ---------- Confirmation & placement tests ----------
 
 
@@ -507,7 +562,8 @@ def test_place_without_confirmation(client):
     h = bearer(token)
     c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 1})
     r = c.post("/api/orders", headers=h, json={"confirmation_token": str(uuid4())})
-    assert r.status_code in (404, 409)
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "CONFIRMATION_NOT_FOUND"
 
 
 def test_confirmed_false_rejected(client):
@@ -522,6 +578,43 @@ def test_confirmed_false_rejected(client):
         json={"preview_id": prev["preview_id"], "stage": "ordinary", "confirmed": False},
     )
     assert r.status_code == 409
+
+
+def test_invalid_confirmation_stage_error_code(client):
+    c, engine, _ = client
+    token = seed(c, engine)
+    h = bearer(token)
+    c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 1})
+    preview = c.post("/api/orders/preview", headers=h).json()
+    response = c.post(
+        "/api/orders/confirm",
+        headers=h,
+        json={"preview_id": preview["preview_id"], "stage": "invalid", "confirmed": True},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_stage"
+
+
+def test_expired_confirmation_error_code(client):
+    c, engine, _ = client
+    token = seed(c, engine)
+    h = bearer(token)
+    c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 1})
+    preview = c.post("/api/orders/preview", headers=h).json()
+    confirmation = c.post(
+        "/api/orders/confirm",
+        headers=h,
+        json={"preview_id": preview["preview_id"], "stage": "ordinary", "confirmed": True},
+    ).json()
+    confirmation_id = UUID(confirmation["confirmation_token"])
+    with Session(engine) as db:
+        db.get(OrderConfirmation, confirmation_id).expires_at = datetime.now(UTC) - timedelta(
+            minutes=1
+        )
+        db.commit()
+    response = c.post("/api/orders", headers=h, json={"confirmation_token": str(confirmation_id)})
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "CONFIRMATION_EXPIRED"
 
 
 def test_ordinary_order_success(client):
