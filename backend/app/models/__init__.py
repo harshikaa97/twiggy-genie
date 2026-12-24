@@ -11,6 +11,15 @@ class Base(DeclarativeBase):
     pass
 
 
+class OrderStatus(StrEnum):
+    placed = "PLACED"
+    accepted = "ACCEPTED"
+    preparing = "PREPARING"
+    out_for_delivery = "OUT_FOR_DELIVERY"
+    delivered = "DELIVERED"
+    cancelled = "CANCELLED"
+
+
 class Diet(StrEnum):
     veg = "veg"
     jain = "jain"

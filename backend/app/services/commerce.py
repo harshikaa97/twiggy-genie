@@ -65,6 +65,7 @@ from app.schemas.commerce import (
     OrderPreviewResponse,
     OrderResponse,
 )
+from app.services import order_simulator
 
 
 def _violation_to_code(violation) -> str:
@@ -932,10 +933,13 @@ def get_order_service(session: Session, user_id: UUID, order_id: UUID) -> OrderR
         )
 
     items = order_items(session, order.id)
+    simulated_status = order_simulator.simulate_status(
+        placed_at=order.placed_at, order=order, settings=get_settings()
+    )
     return OrderResponse(
         order_id=order.id,
         restaurant_id=order.restaurant_id,
-        status=order.status,
+        status=simulated_status,
         total=order.total_amount,
         currency="INR",
         items=[
@@ -958,12 +962,15 @@ def list_orders_service(
     offset = (page - 1) * page_size
     orders = list_orders(session, user_id, offset=offset, limit=page_size)
     total = count_orders(session, user_id)
+    settings = get_settings()
     return {
         "items": [
             {
                 "order_id": o.id,
                 "restaurant_id": o.restaurant_id,
-                "status": o.status,
+                "status": order_simulator.simulate_status(
+                    placed_at=o.placed_at, order=o, settings=settings
+                ),
                 "total": o.total_amount,
                 "currency": "INR",
                 "created_at": o.placed_at,
@@ -974,3 +981,31 @@ def list_orders_service(
         "page": page,
         "page_size": page_size,
     }
+
+
+def get_order_tracking_service(
+    session: Session,
+    user_id: UUID,
+    order_id: UUID,
+    *,
+    now=None,
+    clock=None,
+    settings=None,
+    schedule=None,
+):
+    from app.services import order_simulator
+
+    return order_simulator.track_order(
+        session,
+        user_id,
+        order_id,
+        now=now,
+        clock=clock,
+        settings=settings,
+        schedule=schedule,
+    )
+
+
+# Aliases
+track_order_service = get_order_tracking_service
+order_tracking_service = get_order_tracking_service

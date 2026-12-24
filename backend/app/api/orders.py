@@ -8,6 +8,7 @@ from app.schemas.commerce import (
     ConfirmResponse,
     OrderPreviewResponse,
     OrderResponse,
+    OrderTrackingResponse,
     PlaceOrderRequest,
 )
 from app.services import commerce
@@ -40,3 +41,8 @@ def list_orders(
 @router.get("/orders/{order_id}", response_model=OrderResponse)
 def get_order(order_id: UUID, db: DB, user: Identity):
     return commerce.get_order_service(db, user.id, order_id)
+
+
+@router.get("/orders/{order_id}/tracking", response_model=OrderTrackingResponse)
+def get_order_tracking(order_id: UUID, db: DB, user: Identity):
+    return commerce.get_order_tracking_service(db, user.id, order_id)

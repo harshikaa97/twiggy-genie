@@ -109,3 +109,35 @@ class OrderResponse(BaseModel):
     currency: str = "INR"
     items: list[OrderItemOut] = Field(default_factory=list)
     created_at: datetime
+
+
+class StatusTimelineEntry(BaseModel):
+    status: str
+    timestamp: datetime
+    at: datetime | None = None
+    completed: bool = False
+
+
+class OrderTrackingResponse(BaseModel):
+    order_id: UUID
+    status: str
+    current_status: str | None = None
+    placed_at: datetime
+    order_placed_at: datetime | None = None
+    placement_timestamp: datetime | None = None
+    estimated_delivery_at: datetime | None = None
+    estimated_delivery_timestamp: datetime | None = None
+    estimated_delivery_minutes: int | None = None
+    status_timeline: list[StatusTimelineEntry] = Field(default_factory=list)
+    timeline: list[StatusTimelineEntry] = Field(default_factory=list)
+    completed_stages: list[str] = Field(default_factory=list)
+    remaining_stages: list[str] = Field(default_factory=list)
+    is_terminal: bool = False
+    terminal: bool = False
+    simulated: bool = True
+    tracking_simulated: bool = True
+    is_simulated: bool = True
+    restaurant_id: str | None = None
+    total: Decimal | None = None
+    currency: str = "INR"
+    delivery_address: str | None = None

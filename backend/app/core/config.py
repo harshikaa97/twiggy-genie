@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     delivery_speed_kmph: float = Field(default=25, gt=0, allow_inf_nan=False)
     delivery_road_factor: float = Field(default=1.3, ge=1, allow_inf_nan=False)
     order_simulation_interval_seconds: int = Field(default=30, gt=0)
+    order_simulation_demo_mode: bool = False
+    order_simulation_fast_demo: bool = False
 
 
 @lru_cache

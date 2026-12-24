@@ -176,3 +176,27 @@ Authenticated commerce endpoints (all require bearer token):
 - GET /api/orders/{order_id} — order details
 
 Cart and order state is user-scoped. Hard budgets persist on the active cart. Confirmation stages: ordinary for totals <= INR 2000.00; high_value additionally required for totals strictly above INR 2000.00. Placement consumes the confirmation atomically and is serialized against cart/profile mutations.
+
+## D1.8 deterministic order status simulator
+
+Fulfilment and tracking are simulated. No real restaurant, payment, delivery partner or external API is used.
+
+### Order status lifecycle
+
+`PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`
+
+`CANCELLED` and `DELIVERED` are terminal. Newly placed orders start in `PLACED`.
+
+### Simulation and demo mode
+
+Progression is derived at read time from `placed_at` and `ORDER_SIMULATION_INTERVAL_SECONDS` (default 30 seconds per stage). Enable fast demo mode with `ORDER_SIMULATION_DEMO_MODE=true` or `ORDER_SIMULATION_FAST_DEMO=true` for a one-second interval. No business logic changes.
+
+### Tracking API
+
+Authenticated endpoints:
+
+- `GET /api/orders`
+- `GET /api/orders/{order_id}`
+- `GET /api/orders/{order_id}/tracking`
+
+Tracking responses include `order_id`, `status`/`current_status`, `placed_at`, `estimated_delivery_at`, `status_timeline`, `completed_stages`, `remaining_stages`, `is_terminal` and a simulated-tracking indication. Orders are user-scoped; inaccessible orders return 404. Confirmation tokens are never exposed.

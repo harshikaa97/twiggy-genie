@@ -90,3 +90,66 @@ D1.6 implements reusable validation only. D1.7 must enforce the same guardrails 
 ## D1.7 commerce engine
 
 Cart state is user-scoped with a partial unique index on active carts. Hard budgets persist on the carts table. Checkout previews are stored in order_previews with snapshot hash, total and required stages. Confirmations are stored in order_confirmations with preview linkage. Order placement consumes the confirmation atomically and marks the cart ordered; unique constraints on cart_id and confirmation_id prevent duplicate orders. Placement locks the profile and cart rows for serialization. Order items retain immutable dish name and unit price snapshots. Money uses Decimal throughout.
+
+## D1.8 deterministic order status simulator
+
+### Order status lifecycle
+
+Order statuses reuse the existing persisted enum:
+
+`PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`
+
+`CANCELLED` is terminal and is never advanced. `DELIVERED` is terminal. Newly placed
+orders start in `PLACED`. Statuses never regress.
+
+### Simulation architecture
+
+Fulfilment and tracking are simulated. No real restaurant, payment, delivery partner
+or external API is used. Progression is derived at read time from the persisted
+`placed_at` timestamp and a deterministic `FulfilmentSchedule`. Nothing is persisted
+and no background thread, sleep, Celery, Redis or cron job runs. The same input and
+clock always produce the same status, and progression survives application restarts
+because it is recomputed from persisted timestamps. Concurrent reads cannot create
+invalid transitions because reads are side-effect free.
+
+### Stage timing configuration
+
+Timing is configured through `ORDER_SIMULATION_INTERVAL_SECONDS` (default 30) and
+optional demo flags. Each lifecycle transition uses the configured interval. Demo
+mode may be enabled with `ORDER_SIMULATION_DEMO_MODE=true` or
+`ORDER_SIMULATION_FAST_DEMO=true`, which uses a one-second interval without
+changing business logic. Configuration values are validated; negative, invalid or
+inconsistent durations are rejected.
+
+### Tracking API contract
+
+Authenticated endpoints:
+
+- `GET /api/orders` — order history with simulated `status`.
+- `GET /api/orders/{order_id}` — order details with simulated `status`.
+- `GET /api/orders/{order_id}/tracking` — detailed tracking payload.
+
+Tracking responses include `order_id`, `current_status`/`status`, `placed_at`,
+`estimated_delivery_at`, `status_timeline`, `completed_stages`, `remaining_stages`,
+`is_terminal` and a simulated-tracking indication. Lookups are scoped to the
+authenticated user; inaccessible or missing orders return a non-enumerating 404.
+Confirmation tokens are never exposed.
+
+### User isolation
+
+Every order lookup filters by `user_id` in the database query and returns a generic
+`order_not_found` response for inaccessible orders. No other user's information is
+exposed and immutable item/price snapshots are preserved.
+
+### Future MCP integration point
+
+`app.services.order_simulator.track_order` (also available as
+`app.services.commerce.get_order_tracking_service`) is transport-independent and
+accepts an injectable clock. Future authenticated MCP tools can call it directly
+with a request-scoped session and resolved user identity.
+
+### Known limitations
+
+- Fulfilment and tracking are simulated and are not live delivery data.
+- Delivery estimates are deterministic approximations, not guarantees.
+- Cancelled orders are not implemented as a user action in this milestone.
