@@ -216,7 +216,7 @@ Set these environment variables in the hosting platform's secret/configuration s
 - `JWT_SECRET_KEY` — random secret of at least 32 bytes; use the same value for all workers.
 - `JWT_ALGORITHM=HS256`
 - `ACCESS_TOKEN_EXPIRE_MINUTES` — positive integer.
-- `CORS_ORIGINS` — explicit JSON list of trusted browser origins, for example `["https://app.example.com"]`; production rejects an empty list.
+- `CORS_ORIGINS` — trusted HTTP/HTTPS browser origins. The recommended format is a JSON array such as `["https://app.example.com"]`; a single origin (`https://app.example.com`) and comma-separated origins (`https://app.example.com,https://admin.example.com`) are also accepted. Empty entries, malformed JSON, paths and wildcard origins in production are rejected.
 - `EVALUATION_TOKENS_ENABLED=true` for competition judging, or `false` to disable the public evaluation-token route.
 - `CONFIRMATION_TTL_SECONDS` — positive integer.
 - `DEFAULT_BUDGET`, `DELIVERY_SPEED_KMPH`, `DELIVERY_ROAD_FACTOR`.
