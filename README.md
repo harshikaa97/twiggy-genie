@@ -108,3 +108,53 @@ Set-Location backend
 ..\.venv\Scripts\ruff.exe format --check .
 ..\.venv\Scripts\python.exe -m pip check
 ```
+
+## D1.5 catalogue discovery
+
+All four GET routes require the normal bearer token and use the current profile city, diet and allergens. Query filters can tighten but never relax these constraints. An explicit max_price is a per-dish ceiling in INR, not a checkout budget.
+
+- /api/restaurants — search restaurant name, cuisine or qualifying dish name with q. Filter by cuisine, min_restaurant_rating, is_open or the menu constraints below. Sort by rating (descending), name, eta or distance (ascending).
+- /api/restaurants/{restaurant_id} — details and minimum delivery estimate for the fastest compatible dish. Restaurants with no matching dish do not appear in search or details.
+- /api/restaurants/{restaurant_id}/menu — filter dish name with q, or use min_dish_rating, max_price, max_prep_minutes, max_eta_minutes, max_distance_km (estimated road distance), diet, jain_friendly and repeated excluded_allergens parameters. Menu sorts: rating (descending), name, price, prep or eta (ascending).
+- /api/dishes/{dish_id} — details for a compatible dish in the profile city. Unknown, unsafe and out-of-city dishes return 404.
+
+List responses contain items, total, page (one-based) and page_size (default 20, maximum 100). Ties break by original catalogue ID. Example: GET /api/restaurants?is_open=true&max_price=300&max_eta_minutes=30&sort=eta. Raw restaurant descriptions are not returned.
+
+## D1.6 centralized deterministic guardrails
+
+`backend/app/guardrails/` is the single policy layer for diet, allergens, availability, cart validation, budget, confirmation and ownership checks. It uses only structured fields and Decimal math. It has no LLM, natural-language matching, external API or agent dependency. Discovery reuses the same dietary and allergen rule definitions for SQL filtering; parity tests compare SQL results with in-memory evaluation.
+
+### Dietary compatibility
+
+| Profile diet | Allowed dish categories | Extra rule |
+| --- | --- | --- |
+| veg | veg | none |
+| jain | veg | `jain_friendly = true` |
+| eggetarian | veg, egg | none |
+| nonveg | veg, egg, nonveg | none |
+
+Unknown or missing dish categories fail closed with `INVALID_DIETARY_DATA`. Missing or invalid profile diet never defaults to nonveg. Request diet and `jain_friendly` filters intersect with the profile rule, so they can narrow but never weaken it.
+
+### Allergen policy
+
+Canonical tokens: dairy, egg, gluten, peanut, shellfish, soy, tree_nut. The existing normalization and alias rules are shared with authentication. A dish conflicts when any of its normalized tokens intersects the profile allergens plus any additional exclusions. Additional exclusions only strengthen the profile set. Explicit empty allergen lists remain valid under the synthetic dataset policy. Null, missing, non-list or unknown allergen data fails closed with `UNKNOWN_ALLERGEN_DATA`, and unknown tokens are never silently dropped. Ingestion validation remains the guarantee for stored rows: normalized empty dish-allergen relationships cannot distinguish a missing source list from an explicit empty source list without extra provenance. Vegetarian or Jain labels never imply allergen safety.
+
+### Blocking violations versus warnings
+
+Every violation has a code, severity, human-readable message and optional entity identifiers. `blocking` violations make `allowed` false. `warning` violations keep `allowed` true. Examples: `DIET_VIOLATION`, `ALLERGEN_CONFLICT`, `RESTAURANT_CLOSED`, `CITY_MISMATCH`, `DISH_RESTAURANT_MISMATCH`, `INVALID_QUANTITY`, `MIXED_RESTAURANT_CART`, `CART_EMPTY`, `INVALID_AMOUNT`, `CONFIRMATION_REQUIRED`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_ALREADY_USED`, `CONFIRMATION_STALE`, `CONFIRMATION_SNAPSHOT_MISMATCH`, `CONFIRMATION_TOTAL_MISMATCH`, `ADDITIONAL_CONFIRMATION_REQUIRED`, `CART_NOT_FOUND`, `CONFIRMATION_NOT_FOUND`, `RESOURCE_NOT_FOUND`.
+
+### Cart and budget primitives
+
+Quantities must be integers from 1 to 50 per line; booleans, floats, zero, negatives and larger values return `INVALID_QUANTITY`. A cart uses one restaurant, needs at least one line for checkout, and is validated line by line without removing unsafe items. Subtotals use server-side Decimal prices; client prices and totals are not trusted.
+
+The profile default budget is a soft recommendation: exceeding it returns a `BUDGET_EXCEEDED` warning. An explicit hard budget is binding: exceeding it returns a blocking `BUDGET_EXCEEDED` violation. Totals equal to the budget are not exceeded. Monetary values must be finite and nonnegative. Explicit hard budgets must be persisted or reliably carried through checkout; D1.7 must enforce them server-side and an LLM must not override them.
+
+### Confirmation and ownership primitives
+
+Validation checks missing, expired, consumed, wrong-user, wrong-cart, stale version, snapshot mismatch and total mismatch states. Timestamps are timezone-aware UTC; naive expiry or `now` values fail closed or raise. Future issuance uses `settings.confirmation_ttl_seconds`. Totals of INR 2000.00 or less need ordinary confirmation. Totals strictly above INR 2000.00 need the `high_value` stage; an ordinary confirmation returns `ADDITIONAL_CONFIRMATION_REQUIRED`. D1.6 only supplies reusable checks: token issuance, consumption, atomic locking and replay protection are enforced in D1.7.
+
+Ownership checks accept only the authenticated user identity, return generic non-enumerating errors, and must be combined with `user_id` filters in database queries.
+
+### Browsing versus ordering
+
+Closed restaurants may be browsed but cannot receive new cart items or orders. `is_open` is the only availability authority; `open_hours` is never parsed into conflicting availability. Browsing and ordering still require the profile city.
