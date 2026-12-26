@@ -167,14 +167,14 @@ def register_cart_tools(server: MCPServer) -> None:
     @server.tool(
         name="set_cart_budget",
         description=(
-            "Set or remove the hard budget for the authenticated user's active cart. "
-            "hard_budget is an exact INR amount with at most two decimal places, or null "
-            "to remove the hard budget. The Commerce API enforces the hard budget at "
-            "preview and placement. Lowering a budget needs no confirmation. Increasing "
-            "or removing an existing hard budget is a relaxation: call this only when the "
-            "user explicitly requests it and then set confirm_budget_relaxation=true. "
-            "Never raise or remove a budget on your own and never infer permission from a "
-            "price search. Returns the updated cart." + CART_NOTE
+            "Set or tighten the hard budget for the authenticated user's active cart. "
+            "hard_budget is an exact INR amount with at most two decimal places. Setting "
+            "the first budget and lowering an existing budget are allowed. Passing null "
+            "or a value above an existing hard budget is a sensitive relaxation: this "
+            "model-facing tool always returns confirmation_required and sends no budget "
+            "update. Ask the user to use the trusted Genie cart or checkout UI for that "
+            "change. No model argument can authorize it. The Commerce API enforces the "
+            "hard budget at preview and placement. Returns the updated cart." + CART_NOTE
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False, idempotentHint=False, destructiveHint=False
@@ -189,38 +189,30 @@ def register_cart_tools(server: MCPServer) -> None:
                 max_digits=12,
                 decimal_places=2,
                 description=(
-                    "New hard budget in INR with at most two decimal places. Pass null to "
-                    "remove the hard budget. The argument is required."
+                    "New or tightened hard budget in INR with at most two decimal places. "
+                    "Null is accepted for schema clarity but is blocked when a hard budget "
+                    "exists; use the trusted Genie UI to remove it."
                 ),
             ),
         ],
-        confirm_budget_relaxation: Annotated[
-            bool,
-            Field(
-                description=(
-                    "Set true only after the user explicitly confirms increasing or "
-                    "removing an existing hard budget. Never sent to the backend."
-                )
-            ),
-        ] = False,
     ) -> dict[str, Any]:
         try:
-            if not confirm_budget_relaxation:
-                current = require_object(await commerce_request(ctx, "GET", "/api/cart"))
-                current_budget = current.get("hard_budget")
-                if current_budget is not None:
-                    try:
-                        current_amount = Decimal(str(current_budget))
-                    except Exception:
-                        current_amount = None
-                    if current_amount is not None and (
-                        hard_budget is None or hard_budget > current_amount
-                    ):
-                        raise ConfirmationRequiredError(
-                            "This change increases or removes the existing hard budget. "
-                            "Ask the user to confirm explicitly, then retry with "
-                            "confirm_budget_relaxation=true."
-                        )
+            current = require_object(await commerce_request(ctx, "GET", "/api/cart"))
+            current_budget = current.get("hard_budget")
+            if current_budget is not None:
+                try:
+                    current_amount = Decimal(str(current_budget))
+                except Exception:
+                    current_amount = None
+                if current_amount is not None and (
+                    hard_budget is None or hard_budget > current_amount
+                ):
+                    raise ConfirmationRequiredError(
+                        "This change would increase or remove the existing hard budget. "
+                        "The model-facing tool cannot authorize this sensitive change. Ask "
+                        "the user to make it through the trusted Genie cart or checkout UI. "
+                        "No budget update was sent."
+                    )
             payload = {"hard_budget": format(hard_budget, "f") if hard_budget is not None else None}
             response = await commerce_request(ctx, "PUT", "/api/cart/budget", json_body=payload)
             return require_object(response)

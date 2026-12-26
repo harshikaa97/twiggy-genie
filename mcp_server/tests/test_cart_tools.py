@@ -172,39 +172,35 @@ def test_increasing_or_removing_budget_requires_explicit_confirmation(
 
     result = _run_flow(app, TOKEN_ALICE, flow)
     assert result.is_error is True
-    assert result.structured_content["error"]["code"] == "confirmation_required"
-    assert "confirm_budget_relaxation" in result.structured_content["error"]["message"]
+    error = result.structured_content["error"]
+    assert error["code"] == "confirmation_required"
+    assert "trusted Genie cart or checkout UI" in error["message"]
     puts = _cart_requests(commerce_api, "PUT", "/api/cart/budget")
     assert len(puts) == 1
     assert _body(puts[0]) == {"hard_budget": "500"}
     assert commerce_api.carts[TOKEN_ALICE]["hard_budget"] == "500.00"
 
 
-@pytest.mark.parametrize(
-    ("arguments", "expected_body"),
-    [
-        ({"hard_budget": 600, "confirm_budget_relaxation": True}, {"hard_budget": "600"}),
-        ({"hard_budget": None, "confirm_budget_relaxation": True}, {"hard_budget": None}),
-    ],
-)
-def test_budget_relaxation_succeeds_after_explicit_confirmation(
-    app_factory, commerce_api, arguments, expected_body
+@pytest.mark.parametrize("arguments", [{"hard_budget": 600}, {"hard_budget": None}])
+def test_model_supplied_budget_flag_cannot_increase_or_remove_budget(
+    app_factory, commerce_api, arguments
 ):
     app = app_factory()
 
     async def flow(session):
         await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
         await session.call_tool("set_cart_budget", {"hard_budget": 500})
-        return await session.call_tool("set_cart_budget", arguments)
+        return await session.call_tool(
+            "set_cart_budget", {**arguments, "confirm_budget_relaxation": True}
+        )
 
     result = _run_flow(app, TOKEN_ALICE, flow)
-    assert result.is_error is False
-    assert result.structured_content["hard_budget"] == (
-        None if expected_body["hard_budget"] is None else "600.00"
-    )
+    assert result.is_error is True
+    assert result.structured_content["error"]["code"] == "confirmation_required"
     puts = _cart_requests(commerce_api, "PUT", "/api/cart/budget")
-    assert _body(puts[-1]) == expected_body
-    assert "confirm_budget_relaxation" not in _body(puts[-1])
+    assert len(puts) == 1
+    assert _body(puts[0]) == {"hard_budget": "500"}
+    assert commerce_api.carts[TOKEN_ALICE]["hard_budget"] == "500.00"
 
 
 def test_setting_first_budget_needs_no_confirmation(app_factory, commerce_api):

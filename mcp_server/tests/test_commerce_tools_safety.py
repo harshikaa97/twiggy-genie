@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 
@@ -12,8 +13,6 @@ UUID_IN_PATH = re.compile(
 
 
 def _body(request: httpx.Request) -> dict:
-    import json
-
     return json.loads(request.content or b"{}")
 
 
@@ -24,9 +23,8 @@ def _run_flow(app, token, flow):
     return run_session(app, token, action)
 
 
-def test_every_cart_and_order_tool_forwards_the_authenticated_users_token(
-    app_factory, commerce_api
-):
+def test_supported_tools_forward_token_and_sensitive_tools_fail_closed(app_factory, commerce_api):
+    seeded = commerce_api.seed_order(TOKEN_ALICE)
     app = app_factory()
 
     async def flow(session):
@@ -43,22 +41,13 @@ def test_every_cart_and_order_tool_forwards_the_authenticated_users_token(
         )
         preview = await session.call_tool("preview_order", {})
         results["preview_order"] = preview
-        confirmation = await session.call_tool(
+        results["confirm_order"] = await session.call_tool(
             "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "ordinary",
-                "confirmed": True,
-            },
+            {"preview_id": preview.structured_content["preview_id"], "stage": "ordinary"},
         )
-        results["confirm_order"] = confirmation
-        placed = await session.call_tool(
-            "place_order",
-            {"confirmation_token": confirmation.structured_content["confirmation_token"]},
-        )
-        results["place_order"] = placed
+        results["place_order"] = await session.call_tool("place_order", {})
         results["get_order_status"] = await session.call_tool(
-            "get_order_status", {"order_id": placed.structured_content["order_id"]}
+            "get_order_status", {"order_id": seeded["order_id"]}
         )
         results["list_orders"] = await session.call_tool("list_orders", {})
         coffee = await session.call_tool("add_to_cart", {"dish_id": "D0002", "quantity": 1})
@@ -67,10 +56,15 @@ def test_every_cart_and_order_tool_forwards_the_authenticated_users_token(
             "remove_cart_item", {"item_id": second_item}
         )
         results["clear_cart"] = await session.call_tool("clear_cart", {})
-        return results, first_item, placed.structured_content["order_id"]
+        return results, first_item
 
-    results, first_item, order_id = _run_flow(app, TOKEN_ALICE, flow)
-    assert all(result.is_error is False for result in results.values())
+    results, first_item = _run_flow(app, TOKEN_ALICE, flow)
+    boundary_tools = {"confirm_order", "place_order"}
+    for name, result in results.items():
+        if name in boundary_tools:
+            assert result.is_error is True, name
+        else:
+            assert result.is_error is False, name
     assert set(results) == {
         "get_cart",
         "add_to_cart",
@@ -101,17 +95,15 @@ def test_every_cart_and_order_tool_forwards_the_authenticated_users_token(
         ("DELETE", "/api/cart"),
         ("PUT", "/api/cart/budget"),
         ("POST", "/api/orders/preview"),
-        ("POST", "/api/orders/confirm"),
-        ("POST", "/api/orders"),
         ("GET", "/api/orders/{id}/tracking"),
         ("GET", "/api/orders"),
     }
-    assert any(
-        request.method == "PATCH" and request.url.path.endswith(first_item)
-        for request in data_requests
+    assert not any(request.url.path == "/api/orders/confirm" for request in data_requests)
+    assert not any(
+        request.method == "POST" and request.url.path == "/api/orders" for request in data_requests
     )
     assert any(
-        request.method == "GET" and request.url.path.endswith(f"/{order_id}/tracking")
+        request.method == "PATCH" and request.url.path.endswith(first_item)
         for request in data_requests
     )
     for result in results.values():
@@ -119,6 +111,7 @@ def test_every_cart_and_order_tool_forwards_the_authenticated_users_token(
         assert TOKEN_ALICE not in serialized
         assert "alice@example.com" not in serialized
         assert ALICE_ID not in serialized
+        assert "confirmation_token" not in serialized
 
 
 def test_concurrent_cart_calls_stay_per_user(app_factory, commerce_api):
@@ -154,66 +147,56 @@ def test_concurrent_cart_calls_stay_per_user(app_factory, commerce_api):
         assert ALICE_ID not in serialized
 
 
-def test_no_automatic_retry_of_order_placement(app_factory, commerce_api):
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "method", "path"),
+    [
+        ("add_to_cart", {"dish_id": "D0001", "quantity": 1}, "POST", "/api/cart/items"),
+        ("preview_order", {}, "POST", "/api/orders/preview"),
+    ],
+)
+def test_no_automatic_retry_of_failed_transactional_requests(
+    app_factory, commerce_api, tool_name, arguments, method, path
+):
+    def fail(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": {"code": "internal_error"}})
+
+    commerce_api.set_handler(method, path, fail)
     app = app_factory()
-
-    async def flow(session):
-        await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
-        preview = await session.call_tool("preview_order", {})
-        confirmation = await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "ordinary",
-                "confirmed": True,
-            },
-        )
-
-        def fail(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(500, json={"error": {"code": "internal_error"}})
-
-        commerce_api.set_handler("POST", "/api/orders", fail)
-        return await session.call_tool(
-            "place_order",
-            {"confirmation_token": confirmation.structured_content["confirmation_token"]},
-        )
-
-    result = _run_flow(app, TOKEN_ALICE, flow)
+    result = call_tools(app, TOKEN_ALICE, (tool_name, arguments))
     assert result.is_error is True
     error = result.structured_content["error"]
     assert error["code"] == "commerce_api_unavailable"
     assert "backend_code" not in error
-    posts = commerce_api.token_requests("POST", "/api/orders")
-    assert len(posts) == 1
+    requests = commerce_api.token_requests(method, path)
+    assert len(requests) == 1
     assert commerce_api.orders == {}
     serialized = result.model_dump_json()
     assert "Traceback" not in serialized
     assert TOKEN_ALICE not in serialized
 
 
-def test_no_sensitive_information_in_logs_during_checkout(app_factory, commerce_api, caplog):
-    app = app_factory()
+def test_no_sensitive_information_in_logs_during_checkout_attempt(
+    app_factory, commerce_api, caplog
+):
+    app = app_factory(order_placement_enabled=True)
 
     async def flow(session):
         await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 2})
         preview = await session.call_tool("preview_order", {})
-        confirmation = await session.call_tool(
+        confirm = await session.call_tool(
             "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "ordinary",
-                "confirmed": True,
-            },
+            {"preview_id": preview.structured_content["preview_id"], "stage": "ordinary"},
         )
-        token = confirmation.structured_content["confirmation_token"]
-        await session.call_tool("place_order", {"confirmation_token": token})
-        return token
+        place = await session.call_tool("place_order", {})
+        return confirm, place
 
     with caplog.at_level(logging.INFO):
-        confirmation_token = _run_flow(app, TOKEN_ALICE, flow)
+        results = _run_flow(app, TOKEN_ALICE, flow)
+    for result in results:
+        assert result.is_error is True
+        assert "confirmation_token" not in result.model_dump_json()
     logs = caplog.text
     assert TOKEN_ALICE not in logs
-    assert confirmation_token not in logs
     assert "Bearer " not in logs
     assert "alice@example.com" not in logs
     assert ALICE_ID not in logs
@@ -238,29 +221,8 @@ def test_no_sensitive_information_in_logs_during_checkout(app_factory, commerce_
             "/api/cart/items/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         ),
         ("clear_cart", {}, "DELETE", "/api/cart"),
-        (
-            "set_cart_budget",
-            {"hard_budget": 500, "confirm_budget_relaxation": True},
-            "PUT",
-            "/api/cart/budget",
-        ),
+        ("set_cart_budget", {"hard_budget": 500}, "PUT", "/api/cart/budget"),
         ("preview_order", {}, "POST", "/api/orders/preview"),
-        (
-            "confirm_order",
-            {
-                "preview_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-                "stage": "ordinary",
-                "confirmed": True,
-            },
-            "POST",
-            "/api/orders/confirm",
-        ),
-        (
-            "place_order",
-            {"confirmation_token": "cccccccc-cccc-cccc-cccc-cccccccccccc"},
-            "POST",
-            "/api/orders",
-        ),
         (
             "get_order_status",
             {"order_id": "dddddddd-dddd-dddd-dddd-dddddddddddd"},
@@ -283,7 +245,7 @@ def test_no_sensitive_information_in_logs_during_checkout(app_factory, commerce_
         ),
     ],
 )
-def test_cart_and_order_tools_return_structured_errors_for_timeout_and_unavailable_api(
+def test_tools_return_structured_errors_for_timeout_and_unavailable_api(
     app_factory,
     commerce_api,
     tool_name,
@@ -379,78 +341,12 @@ def test_cart_and_order_tools_return_structured_errors_for_timeout_and_unavailab
             "validation_failed",
         ),
         (
-            "confirm_order",
-            {
-                "preview_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-                "stage": "ordinary",
-                "confirmed": True,
-            },
+            "preview_order",
+            {},
             "POST",
-            "/api/orders/confirm",
+            "/api/orders/preview",
             409,
-            "CONFIRMATION_EXPIRED",
-            "conflict",
-        ),
-        (
-            "confirm_order",
-            {
-                "preview_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-                "stage": "ordinary",
-                "confirmed": True,
-            },
-            "POST",
-            "/api/orders/confirm",
-            409,
-            "CONFIRMATION_STALE",
-            "conflict",
-        ),
-        (
-            "confirm_order",
-            {
-                "preview_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-                "stage": "high_value",
-                "confirmed": True,
-            },
-            "POST",
-            "/api/orders/confirm",
-            409,
-            "CONFIRMATION_REQUIRED",
-            "conflict",
-        ),
-        (
-            "place_order",
-            {"confirmation_token": "cccccccc-cccc-cccc-cccc-cccccccccccc"},
-            "POST",
-            "/api/orders",
-            409,
-            "CONFIRMATION_NOT_FOUND",
-            "conflict",
-        ),
-        (
-            "place_order",
-            {"confirmation_token": "cccccccc-cccc-cccc-cccc-cccccccccccc"},
-            "POST",
-            "/api/orders",
-            409,
-            "CONFIRMATION_ALREADY_USED",
-            "conflict",
-        ),
-        (
-            "place_order",
-            {"confirmation_token": "cccccccc-cccc-cccc-cccc-cccccccccccc"},
-            "POST",
-            "/api/orders",
-            409,
-            "CONFIRMATION_SNAPSHOT_MISMATCH",
-            "conflict",
-        ),
-        (
-            "place_order",
-            {"confirmation_token": "cccccccc-cccc-cccc-cccc-cccccccccccc"},
-            "POST",
-            "/api/orders",
-            409,
-            "ADDITIONAL_CONFIRMATION_REQUIRED",
+            "CART_EMPTY",
             "conflict",
         ),
         (

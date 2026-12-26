@@ -167,58 +167,60 @@ def test_unrelated_update_keeps_existing_allergy_restrictions(app_factory, comme
         {"allergens": ["soy"]},
     ],
 )
-def test_removing_existing_allergen_requires_explicit_confirmation(
-    app_factory, commerce_api, arguments
-):
+def test_removing_existing_allergen_is_blocked(app_factory, commerce_api, arguments):
     app = app_factory()
     result = call_tools(app, TOKEN_ALICE, ("update_profile", arguments))
     assert result.is_error is True
-    assert result.structured_content["error"]["code"] == "confirmation_required"
-    assert "confirm_sensitive_change" in result.structured_content["error"]["message"]
+    error = result.structured_content["error"]
+    assert error["code"] == "confirmation_required"
+    assert "trusted Genie profile UI" in error["message"]
     updates = [r for r in _profile_requests(commerce_api) if r.method == "PATCH"]
     assert updates == []
     assert commerce_api.profiles[TOKEN_ALICE]["allergens"] == ["peanut"]
     assert TOKEN_ALICE not in result.model_dump_json()
 
 
-def test_removing_allergen_succeeds_after_explicit_confirmation(app_factory, commerce_api):
+@pytest.mark.parametrize("arguments", [{"allergens": []}, {"allergens": ["soy"]}])
+def test_model_supplied_sensitive_flag_cannot_remove_allergen(app_factory, commerce_api, arguments):
     app = app_factory()
     result = call_tools(
         app,
         TOKEN_ALICE,
-        (
-            "update_profile",
-            {"allergens": [], "confirm_sensitive_change": True},
-        ),
+        ("update_profile", {**arguments, "confirm_sensitive_change": True}),
     )
-    assert result.is_error is False
-    assert result.structured_content["allergens"] == []
+    assert result.is_error is True
+    assert result.structured_content["error"]["code"] == "confirmation_required"
     updates = [r for r in _profile_requests(commerce_api) if r.method == "PATCH"]
-    assert _body(updates[0]) == {"allergens": []}
+    assert updates == []
+    assert commerce_api.profiles[TOKEN_ALICE]["allergens"] == ["peanut"]
 
 
 @pytest.mark.parametrize("new_diet", ["eggetarian", "nonveg"])
-def test_relaxing_diet_requires_explicit_confirmation(app_factory, commerce_api, new_diet):
+def test_relaxing_diet_is_blocked(app_factory, commerce_api, new_diet):
     app = app_factory()
     result = call_tools(app, TOKEN_ALICE, ("update_profile", {"diet": new_diet}))
     assert result.is_error is True
-    assert result.structured_content["error"]["code"] == "confirmation_required"
+    error = result.structured_content["error"]
+    assert error["code"] == "confirmation_required"
+    assert "trusted Genie profile UI" in error["message"]
     updates = [r for r in _profile_requests(commerce_api) if r.method == "PATCH"]
     assert updates == []
     assert commerce_api.profiles[TOKEN_ALICE]["diet"] == "veg"
 
 
-def test_relaxing_diet_succeeds_after_explicit_confirmation(app_factory, commerce_api):
+@pytest.mark.parametrize("new_diet", ["eggetarian", "nonveg"])
+def test_model_supplied_sensitive_flag_cannot_relax_diet(app_factory, commerce_api, new_diet):
     app = app_factory()
     result = call_tools(
         app,
         TOKEN_ALICE,
-        ("update_profile", {"diet": "nonveg", "confirm_sensitive_change": True}),
+        ("update_profile", {"diet": new_diet, "confirm_sensitive_change": True}),
     )
-    assert result.is_error is False
-    assert result.structured_content["diet"] == "nonveg"
+    assert result.is_error is True
+    assert result.structured_content["error"]["code"] == "confirmation_required"
     updates = [r for r in _profile_requests(commerce_api) if r.method == "PATCH"]
-    assert _body(updates[0]) == {"diet": "nonveg"}
+    assert updates == []
+    assert commerce_api.profiles[TOKEN_ALICE]["diet"] == "veg"
 
 
 @pytest.mark.parametrize(

@@ -72,10 +72,11 @@ def register_profile_tools(server: MCPServer) -> None:
             "Update the authenticated user's profile. Omitted fields stay unchanged. "
             "Pass null for address, latitude and longitude to clear them; supply latitude "
             "and longitude together. Allergens are replaced by the full list supplied. "
-            "Call this only when the user explicitly asks to change a profile field. "
-            "Removing an existing allergen or relaxing the diet is a sensitive change: "
-            "the user must confirm explicitly, then call again with "
-            "confirm_sensitive_change=true. Never infer permission from a food search."
+            "Adding an allergen, tightening the diet and changing ordinary fields are "
+            "allowed. Removing an existing allergen or relaxing the diet is a sensitive "
+            "change: this model-facing tool always returns confirmation_required and sends "
+            "no update. Ask the user to make that sensitive change through the trusted "
+            "authenticated Genie profile UI. No model argument can authorize it."
         ),
         annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=True, destructiveHint=False),
     )
@@ -102,9 +103,9 @@ def register_profile_tools(server: MCPServer) -> None:
             DietValue | None,
             Field(
                 description=(
-                    "New dietary preference: veg, jain, eggetarian or nonveg. Changing "
-                    "to a less restrictive diet needs confirm_sensitive_change=true. "
-                    "Omit to keep the current diet."
+                    "New dietary preference: veg, jain, eggetarian or nonveg. Tightening "
+                    "the diet is allowed. Relaxing it returns confirmation_required and "
+                    "needs the trusted Genie profile UI. Omit to keep the current diet."
                 )
             ),
         ] = None,
@@ -114,8 +115,9 @@ def register_profile_tools(server: MCPServer) -> None:
                 description=(
                     "Complete replacement list of allergens to avoid. Canonical values: "
                     "dairy, egg, gluten, peanut, shellfish, soy, tree_nut. Omit to keep "
-                    "current allergens. Removing any current allergen needs "
-                    "confirm_sensitive_change=true."
+                    "current allergens. Adding allergens is allowed. Removing any current "
+                    "allergen returns confirmation_required and needs the trusted Genie "
+                    "profile UI."
                 )
             ),
         ] = None,
@@ -159,15 +161,6 @@ def register_profile_tools(server: MCPServer) -> None:
                 ),
             ),
         ] = None,
-        confirm_sensitive_change: Annotated[
-            bool,
-            Field(
-                description=(
-                    "Set true only after the user explicitly confirms removing an "
-                    "existing allergen or relaxing the dietary preference."
-                )
-            ),
-        ] = False,
     ) -> dict[str, Any]:
         raw_arguments = _raw_arguments(ctx)
         values = {
@@ -194,11 +187,12 @@ def register_profile_tools(server: MCPServer) -> None:
         try:
             if "allergens" in payload or "diet" in payload:
                 current = require_object(await commerce_request(ctx, "GET", "/api/profile"))
-                if _is_sensitive_change(current, payload) and not confirm_sensitive_change:
+                if _is_sensitive_change(current, payload):
                     raise ConfirmationRequiredError(
-                        "This update removes an existing allergen or relaxes the dietary "
-                        "preference. Ask the user to confirm explicitly, then retry with "
-                        "confirm_sensitive_change=true."
+                        "This update would remove an existing allergen or relax the dietary "
+                        "preference. The model-facing tool cannot authorize this sensitive "
+                        "change. Ask the user to make it through the trusted Genie profile "
+                        "UI. No profile update was sent."
                     )
             response = await commerce_request(ctx, "PATCH", "/api/profile", json_body=payload)
             return require_object(response)

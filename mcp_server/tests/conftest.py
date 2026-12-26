@@ -113,6 +113,38 @@ class FakeCommerceAPI:
             if request.method == method and request.url.path == path
         ]
 
+    def seed_order(
+        self,
+        token: str,
+        *,
+        order_id: str | None = None,
+        status: str = "PLACED",
+        total: str = "360.00",
+        restaurant_id: str = "R001",
+        placed_at: datetime | None = None,
+    ) -> dict:
+        now = placed_at or datetime.now(UTC)
+        order = {
+            "order_id": order_id or str(uuid4()),
+            "restaurant_id": restaurant_id,
+            "status": status,
+            "total": total,
+            "currency": "INR",
+            "items": [
+                {
+                    "dish_id": "D0001",
+                    "dish_name_snapshot": "Mysore Masala Dosa",
+                    "unit_price_snapshot": "180.00",
+                    "quantity": 2,
+                    "line_total": total,
+                }
+            ],
+            "created_at": now.isoformat(),
+            "_placed_at": now,
+        }
+        self.orders.setdefault(token, []).append(order)
+        return {key: value for key, value in order.items() if not key.startswith("_")}
+
     def _profile_response(self, token: str) -> httpx.Response:
         profile = self.profiles.get(token)
         if profile is None:
@@ -624,9 +656,7 @@ def commerce_api():
 @pytest.fixture
 def app_factory(commerce_api):
     def factory(**overrides):
-        values = {"order_placement_enabled": True}
-        values.update(overrides)
-        settings = Settings(_env_file=None, app_env="test", **values)
+        settings = Settings(_env_file=None, app_env="test", **overrides)
         return create_app(settings, commerce_transport=httpx.MockTransport(commerce_api.handle))
 
     return factory

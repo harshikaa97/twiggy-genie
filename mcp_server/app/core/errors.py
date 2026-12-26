@@ -60,8 +60,8 @@ class ConfirmationRequiredError(MCPError):
 class OrderPlacementDisabledError(MCPError):
     code = "order_placement_disabled"
     default_message = (
-        "Order placement is disabled by configuration until the trusted user-confirmation "
-        "boundary is available."
+        "Model-facing order placement is disabled by configuration. Use the trusted Genie "
+        "checkout handler."
     )
     status_code = 503
 

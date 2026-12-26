@@ -58,6 +58,10 @@ FORBIDDEN_ARGUMENTS = {
     "ignore_diet",
     "bypass_allergens",
     "include_unsafe",
+    "confirm_sensitive_change",
+    "confirm_budget_relaxation",
+    "confirmation_token",
+    "confirmed",
 }
 
 
@@ -112,6 +116,13 @@ def test_descriptions_are_clear_and_distinguish_ids(app_factory):
     assert "restaurant ID" in tools["get_dish"].description
     assert "never a dish ID" in tools["get_restaurant"].description
     assert "never" in tools["get_dish"].description.lower()
+    assert "trusted Genie checkout UI" in tools["preview_order"].description
+    assert "fails closed" in tools["confirm_order"].description
+    assert "confirmation_required" in tools["confirm_order"].description
+    assert "fails closed" in tools["place_order"].description
+    assert "ORDER_PLACEMENT_ENABLED" in tools["place_order"].description
+    assert "trusted authenticated Genie profile UI" in tools["update_profile"].description
+    assert "confirmation_required" in tools["set_cart_budget"].description
 
 
 def test_tool_schemas_have_no_authentication_or_unsafe_arguments(app_factory):
@@ -144,7 +155,6 @@ def test_tool_schemas_have_typed_inputs(app_factory):
     assert tools["get_profile"].input_schema.get("required", []) == []
     update = tools["update_profile"].input_schema
     assert update.get("required", []) == []
-    assert "confirm_sensitive_change" in update["properties"]
     assert "allergens" in update["properties"]
 
     def enum_values(spec):
@@ -178,13 +188,12 @@ def test_tool_schemas_have_typed_inputs(app_factory):
     assert update_item["properties"]["item_id"]["type"] == "string"
     budget = tools["set_cart_budget"].input_schema
     assert budget["required"] == ["hard_budget"]
-    assert "confirm_budget_relaxation" in budget["properties"]
     confirm = tools["confirm_order"].input_schema
-    assert confirm["required"] == ["preview_id", "stage", "confirmed"]
+    assert confirm["required"] == ["preview_id", "stage"]
     assert enum_values(confirm["properties"]["stage"]) == ["ordinary", "high_value"]
-    assert confirm["properties"]["confirmed"]["type"] == "boolean"
     place = tools["place_order"].input_schema
-    assert place["required"] == ["confirmation_token"]
+    assert place.get("properties", {}) == {}
+    assert place.get("required", []) == []
     assert tools["get_order_status"].input_schema["required"] == ["order_id"]
     orders = tools["list_orders"].input_schema
     assert orders.get("required", []) == []

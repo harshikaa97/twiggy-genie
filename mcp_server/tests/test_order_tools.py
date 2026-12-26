@@ -1,13 +1,9 @@
-import json
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
 from conftest import TOKEN_ALICE, TOKEN_BOB
 from mcp_helpers import call_tools, run_session
-
-
-def _body(request: httpx.Request) -> dict:
-    return json.loads(request.content or b"{}")
 
 
 def _run_flow(app, token, flow):
@@ -21,26 +17,20 @@ def _order_posts(commerce_api) -> list[httpx.Request]:
     return commerce_api.token_requests("POST", "/api/orders")
 
 
-async def _prepared_confirm(session, dish_id="D0001", quantity=2):
-    await session.call_tool("add_to_cart", {"dish_id": dish_id, "quantity": quantity})
-    preview = await session.call_tool("preview_order", {})
-    confirmation = await session.call_tool(
-        "confirm_order",
-        {
-            "preview_id": preview.structured_content["preview_id"],
-            "stage": "ordinary",
-            "confirmed": True,
-        },
-    )
-    return preview, confirmation
+def _confirm_posts(commerce_api) -> list[httpx.Request]:
+    return commerce_api.token_requests("POST", "/api/orders/confirm")
+
+
+async def _preview_with_cart(session, quantity=2):
+    await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": quantity})
+    return await session.call_tool("preview_order", {})
 
 
 def test_successful_order_preview(app_factory, commerce_api):
     app = app_factory()
 
     async def flow(session):
-        await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 2})
-        return await session.call_tool("preview_order", {})
+        return await _preview_with_cart(session, quantity=2)
 
     result = _run_flow(app, TOKEN_ALICE, flow)
     assert result.is_error is False
@@ -59,36 +49,37 @@ def test_successful_order_preview(app_factory, commerce_api):
     assert data["items"][0]["quantity"] == 2
     assert data["items"][0]["unit_price"] == "180.00"
     assert data["items"][0]["line_total"] == "360.00"
+    assert "confirmation_token" not in data
     previews = commerce_api.token_requests("POST", "/api/orders/preview")
     assert len(previews) == 1
     assert previews[0].headers["authorization"] == f"Bearer {TOKEN_ALICE}"
     assert _order_posts(commerce_api) == []
+    assert _confirm_posts(commerce_api) == []
 
 
-def test_preview_order_does_not_place_or_confirm(app_factory, commerce_api):
+def test_preview_order_does_not_confirm_or_place(app_factory, commerce_api):
     app = app_factory()
 
     async def flow(session):
-        await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
-        await session.call_tool("preview_order", {})
+        await _preview_with_cart(session, quantity=1)
         return await session.call_tool("list_orders", {})
 
     history = _run_flow(app, TOKEN_ALICE, flow)
     assert history.is_error is False
     assert history.structured_content["total"] == 0
     assert _order_posts(commerce_api) == []
-    assert commerce_api.token_requests("POST", "/api/orders/confirm") == []
+    assert _confirm_posts(commerce_api) == []
 
 
 def test_empty_cart_preview_rejection(app_factory, commerce_api):
     app = app_factory()
-    result = call_tools(
+    results = call_tools(
         app,
         TOKEN_ALICE,
         ("get_cart", {}),
         ("preview_order", {}),
     )
-    preview = result[1]
+    preview = results[1]
     assert preview.is_error is True
     error = preview.structured_content["error"]
     assert error["code"] == "conflict"
@@ -125,370 +116,221 @@ def test_preview_returns_authoritative_backend_totals_unchanged(app_factory, com
     assert result.structured_content == authoritative
 
 
-def test_ordinary_confirmation_flow_and_no_automatic_placement(app_factory, commerce_api):
+def test_high_value_preview_requires_additional_confirmation_stage(app_factory, commerce_api):
     app = app_factory()
 
     async def flow(session):
-        preview, confirmation = await _prepared_confirm(session)
-        return preview, confirmation
+        return await _preview_with_cart(session, quantity=12)
 
-    preview, confirmation = _run_flow(app, TOKEN_ALICE, flow)
-    assert confirmation.is_error is False
-    data = confirmation.structured_content
-    assert data["status"] == "confirmed"
-    assert data["confirmation_token"]
-    assert data["next_stage"] is None
-    assert data["expires_at"]
-    confirm_requests = commerce_api.token_requests("POST", "/api/orders/confirm")
-    assert len(confirm_requests) == 1
-    body = _body(confirm_requests[0])
-    assert body == {
-        "preview_id": preview.structured_content["preview_id"],
-        "stage": "ordinary",
-        "confirmed": True,
-    }
-    assert confirm_requests[0].headers["authorization"] == f"Bearer {TOKEN_ALICE}"
-    assert _order_posts(commerce_api) == []
-
-
-def test_high_value_order_requires_ordinary_then_high_value_confirmation(app_factory, commerce_api):
-    app = app_factory()
-
-    async def flow(session):
-        await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 12})
-        preview = await session.call_tool("preview_order", {})
-        high_first = await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "high_value",
-                "confirmed": True,
-            },
-        )
-        ordinary = await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "ordinary",
-                "confirmed": True,
-            },
-        )
-        high = await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "high_value",
-                "confirmed": True,
-            },
-        )
-        placed = await session.call_tool(
-            "place_order",
-            {"confirmation_token": high.structured_content["confirmation_token"]},
-        )
-        return preview, high_first, ordinary, high, placed
-
-    preview, high_first, ordinary, high, placed = _run_flow(app, TOKEN_ALICE, flow)
+    preview = _run_flow(app, TOKEN_ALICE, flow)
+    assert preview.is_error is False
     assert preview.structured_content["total"] == "2160.00"
     assert preview.structured_content["required_confirmation_stages"] == [
         "ordinary",
         "high_value",
     ]
-    assert high_first.is_error is True
-    assert high_first.structured_content["error"]["backend_code"] == "CONFIRMATION_REQUIRED"
-    assert ordinary.is_error is False
-    assert ordinary.structured_content["confirmation_token"] is None
-    assert ordinary.structured_content["next_stage"] == "high_value"
-    assert high.is_error is False
-    assert high.structured_content["confirmation_token"]
-    assert high.structured_content["next_stage"] is None
-    assert placed.is_error is False
-    assert placed.structured_content["total"] == "2160.00"
-    assert placed.structured_content["status"] == "PLACED"
-
-
-def test_confirm_false_is_rejected_and_not_forwarded_after_false(app_factory, commerce_api):
-    app = app_factory()
-
-    async def flow(session):
-        await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
-        preview = await session.call_tool("preview_order", {})
-        return await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "ordinary",
-                "confirmed": False,
-            },
-        )
-
-    result = _run_flow(app, TOKEN_ALICE, flow)
-    assert result.is_error is True
-    error = result.structured_content["error"]
-    assert error["code"] == "conflict"
-    assert error["backend_code"] == "confirmation_not_confirmed"
-    assert result.structured_content != {"status": "confirmed"}
+    assert "confirmation_token" not in preview.structured_content
+    assert _confirm_posts(commerce_api) == []
     assert _order_posts(commerce_api) == []
 
 
-def test_invalid_confirmation_stage_is_rejected_before_backend(app_factory, commerce_api):
-    app = app_factory()
-    result = call_tools(
-        app,
-        TOKEN_ALICE,
-        (
-            "confirm_order",
-            {
-                "preview_id": str(uuid4()),
-                "stage": "bogus",
-                "confirmed": True,
-            },
-        ),
-    )
-    assert result.is_error is True
-    assert commerce_api.token_requests("POST", "/api/orders/confirm") == []
-
-
-def test_high_value_stage_on_ordinary_order_is_forwarded_as_backend_error(
-    app_factory, commerce_api
-):
-    app = app_factory()
-
-    async def flow(session):
-        await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
-        preview = await session.call_tool("preview_order", {})
-        return await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "high_value",
-                "confirmed": True,
-            },
-        )
-
-    result = _run_flow(app, TOKEN_ALICE, flow)
-    assert result.is_error is True
-    error = result.structured_content["error"]
-    assert error["code"] == "conflict"
-    assert error["backend_code"] == "invalid_stage"
-    assert error["upstream_status"] == 409
-
-
-def test_expired_preview_is_forwarded(app_factory, commerce_api):
-    app = app_factory()
-
-    async def flow(session):
-        await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
-        preview = await session.call_tool("preview_order", {})
-        commerce_api.previews[preview.structured_content["preview_id"]]["expired"] = True
-        return await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "ordinary",
-                "confirmed": True,
-            },
-        )
-
-    result = _run_flow(app, TOKEN_ALICE, flow)
-    assert result.is_error is True
-    error = result.structured_content["error"]
-    assert error["code"] == "conflict"
-    assert error["backend_code"] == "CONFIRMATION_EXPIRED"
-    assert _order_posts(commerce_api) == []
-
-
-def test_stale_cart_snapshot_is_forwarded_on_confirm_and_place(app_factory, commerce_api):
-    app = app_factory()
-
-    async def flow(session):
-        await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
-        preview = await session.call_tool("preview_order", {})
-        confirm = await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "ordinary",
-                "confirmed": True,
-            },
-        )
-        item_id = commerce_api.carts[TOKEN_ALICE]["items"][0]["item_id"]
-        await session.call_tool("update_cart_item", {"item_id": item_id, "quantity": 2})
-        confirm_after_change = await session.call_tool(
-            "confirm_order",
-            {
-                "preview_id": preview.structured_content["preview_id"],
-                "stage": "ordinary",
-                "confirmed": True,
-            },
-        )
-        placed = await session.call_tool(
-            "place_order",
-            {"confirmation_token": confirm.structured_content["confirmation_token"]},
-        )
-        return confirm_after_change, placed
-
-    confirm_after_change, placed = _run_flow(app, TOKEN_ALICE, flow)
-    for result in (confirm_after_change, placed):
-        assert result.is_error is True
-        assert result.structured_content["error"]["code"] == "conflict"
-        assert result.structured_content["error"]["backend_code"] == "CONFIRMATION_STALE"
-    assert len(_order_posts(commerce_api)) == 1
-    assert commerce_api.orders == {}
-
-
-def test_snapshot_mismatch_error_is_forwarded(app_factory, commerce_api):
+def test_model_facing_confirm_order_fails_closed_without_upstream_call(app_factory, commerce_api):
+    leaked = str(uuid4())
     commerce_api.set_json(
         "POST",
         "/api/orders/confirm",
-        {"error": {"code": "CONFIRMATION_SNAPSHOT_MISMATCH"}},
-        status=409,
+        {
+            "status": "confirmed",
+            "confirmation_token": leaked,
+            "next_stage": None,
+            "expires_at": "2026-12-26T12:00:00Z",
+        },
     )
     app = app_factory()
-    result = call_tools(
-        app,
-        TOKEN_ALICE,
-        (
+
+    async def flow(session):
+        preview = await _preview_with_cart(session)
+        confirmed = await session.call_tool(
             "confirm_order",
-            {"preview_id": str(uuid4()), "stage": "ordinary", "confirmed": True},
-        ),
-    )
-    assert result.is_error is True
-    error = result.structured_content["error"]
-    assert error["code"] == "conflict"
-    assert error["backend_code"] == "CONFIRMATION_SNAPSHOT_MISMATCH"
-
-
-def test_placement_without_confirmation_is_rejected(app_factory, commerce_api):
-    app = app_factory()
-    token = str(uuid4())
-    results = call_tools(
-        app,
-        TOKEN_ALICE,
-        ("place_order", {"confirmation_token": token}),
-    )
-    assert results.is_error is True
-    error = results.structured_content["error"]
-    assert error["code"] == "conflict"
-    assert error["backend_code"] == "CONFIRMATION_NOT_FOUND"
-    assert error["upstream_status"] == 409
-    assert commerce_api.orders == {}
-
-
-def test_place_order_rejects_invalid_token_identifier(app_factory, commerce_api):
-    app = app_factory()
-    result = call_tools(app, TOKEN_ALICE, ("place_order", {"confirmation_token": "not-a-uuid"}))
-    assert result.is_error is True
-    assert _order_posts(commerce_api) == []
-
-
-def test_place_order_disabled_by_default_until_trusted_boundary(app_factory, commerce_api):
-    app = app_factory(order_placement_enabled=False)
-
-    async def flow(session):
-        preview, confirmation = await _prepared_confirm(session)
-        placed = await session.call_tool(
-            "place_order",
-            {"confirmation_token": confirmation.structured_content["confirmation_token"]},
+            {"preview_id": preview.structured_content["preview_id"], "stage": "ordinary"},
         )
-        return preview, confirmation, placed
+        return preview, confirmed
 
-    _, _, placed = _run_flow(app, TOKEN_ALICE, flow)
-    assert placed.is_error is True
-    assert placed.structured_content["error"]["code"] == "order_placement_disabled"
+    preview, confirmed = _run_flow(app, TOKEN_ALICE, flow)
+    assert confirmed.is_error is True
+    error = confirmed.structured_content["error"]
+    assert error["code"] == "confirmation_required"
+    assert "trusted Genie checkout UI" in error["message"]
+    assert _confirm_posts(commerce_api) == []
     assert _order_posts(commerce_api) == []
-    assert commerce_api.orders == {}
+    serialized = confirmed.model_dump_json()
+    assert leaked not in serialized
+    assert "confirmation_token" not in serialized
+    assert preview.structured_content["preview_id"] not in serialized
 
 
-def test_successful_confirmed_placement(app_factory, commerce_api):
+def test_model_facing_confirm_order_high_value_fails_closed(app_factory, commerce_api):
+    leaked = str(uuid4())
+    commerce_api.set_json(
+        "POST",
+        "/api/orders/confirm",
+        {"status": "confirmed", "confirmation_token": leaked},
+    )
     app = app_factory()
 
     async def flow(session):
-        preview, confirmation = await _prepared_confirm(session, quantity=2)
-        token = confirmation.structured_content["confirmation_token"]
-        placed = await session.call_tool("place_order", {"confirmation_token": token})
-        cart = await session.call_tool("get_cart", {})
-        return confirmation, placed, cart
+        preview = await _preview_with_cart(session, quantity=12)
+        ordinary = await session.call_tool(
+            "confirm_order",
+            {"preview_id": preview.structured_content["preview_id"], "stage": "ordinary"},
+        )
+        high = await session.call_tool(
+            "confirm_order",
+            {"preview_id": preview.structured_content["preview_id"], "stage": "high_value"},
+        )
+        return preview, ordinary, high
 
-    confirmation, placed, cart = _run_flow(app, TOKEN_ALICE, flow)
-    assert placed.is_error is False
-    order = placed.structured_content
-    assert order["order_id"]
-    assert order["restaurant_id"] == "R001"
-    assert order["status"] == "PLACED"
-    assert order["total"] == "360.00"
-    assert order["currency"] == "INR"
-    assert order["created_at"]
-    item = order["items"][0]
-    assert item["dish_id"] == "D0001"
-    assert item["dish_name_snapshot"] == "Mysore Masala Dosa"
-    assert item["unit_price_snapshot"] == "180.00"
-    assert item["quantity"] == 2
-    assert item["line_total"] == "360.00"
-    assert cart.structured_content["items"] == []
-    posts = _order_posts(commerce_api)
-    assert len(posts) == 1
-    assert _body(posts[0]) == {
-        "confirmation_token": confirmation.structured_content["confirmation_token"]
-    }
-    assert posts[0].headers["authorization"] == f"Bearer {TOKEN_ALICE}"
+    preview, ordinary, high = _run_flow(app, TOKEN_ALICE, flow)
+    assert "high_value" in preview.structured_content["required_confirmation_stages"]
+    for result in (ordinary, high):
+        assert result.is_error is True
+        assert result.structured_content["error"]["code"] == "confirmation_required"
+        serialized = result.model_dump_json()
+        assert leaked not in serialized
+        assert "confirmation_token" not in serialized
+    assert _confirm_posts(commerce_api) == []
+    assert _order_posts(commerce_api) == []
 
 
-def test_expired_confirmation_token_is_forwarded(app_factory, commerce_api):
+def test_model_supplied_confirmation_boolean_cannot_confirm(app_factory, commerce_api):
     app = app_factory()
 
     async def flow(session):
-        preview, confirmation = await _prepared_confirm(session)
-        token = confirmation.structured_content["confirmation_token"]
-        commerce_api.confirmations[token]["expired"] = True
-        return await session.call_tool("place_order", {"confirmation_token": token})
+        preview = await _preview_with_cart(session)
+        return await session.call_tool(
+            "confirm_order",
+            {
+                "preview_id": preview.structured_content["preview_id"],
+                "stage": "ordinary",
+                "confirmed": True,
+            },
+        )
 
     result = _run_flow(app, TOKEN_ALICE, flow)
     assert result.is_error is True
-    error = result.structured_content["error"]
-    assert error["code"] == "conflict"
-    assert error["backend_code"] == "CONFIRMATION_EXPIRED"
-    assert commerce_api.orders.get(TOKEN_ALICE, []) == []
+    assert result.structured_content["error"]["code"] == "confirmation_required"
+    assert _confirm_posts(commerce_api) == []
+    assert "confirmation_token" not in result.model_dump_json()
 
 
-def test_reused_confirmation_token_and_duplicate_placement_prevention(app_factory, commerce_api):
+def test_model_facing_place_order_disabled_by_default(app_factory, commerce_api):
+    leaked_order = {
+        "order_id": str(uuid4()),
+        "restaurant_id": "R001",
+        "status": "PLACED",
+        "total": "360.00",
+        "currency": "INR",
+        "items": [],
+        "created_at": "2026-12-26T12:00:00Z",
+    }
+    commerce_api.set_json("POST", "/api/orders", leaked_order, status=201)
     app = app_factory()
+    results = call_tools(
+        app,
+        TOKEN_ALICE,
+        (
+            "place_order",
+            {"confirmation_token": str(uuid4())},
+        ),
+    )
+    assert results.is_error is True
+    error = results.structured_content["error"]
+    assert error["code"] == "order_placement_disabled"
+    assert "trusted Genie checkout handler" in error["message"]
+    assert _order_posts(commerce_api) == []
+    serialized = results.model_dump_json()
+    assert leaked_order["order_id"] not in serialized
+    assert "confirmation_token" not in serialized
+
+
+def test_enabling_order_placement_flag_does_not_bypass_boundary(app_factory, commerce_api):
+    leaked_order = {
+        "order_id": str(uuid4()),
+        "restaurant_id": "R001",
+        "status": "PLACED",
+        "total": "360.00",
+        "currency": "INR",
+        "items": [],
+        "created_at": "2026-12-26T12:00:00Z",
+    }
+    leaked_token = str(uuid4())
+    commerce_api.set_json("POST", "/api/orders", leaked_order, status=201)
+    commerce_api.set_json(
+        "POST",
+        "/api/orders/confirm",
+        {"status": "confirmed", "confirmation_token": leaked_token},
+    )
+    app = app_factory(order_placement_enabled=True)
 
     async def flow(session):
-        preview, confirmation = await _prepared_confirm(session)
-        token = confirmation.structured_content["confirmation_token"]
-        first = await session.call_tool("place_order", {"confirmation_token": token})
-        reused = await session.call_tool("place_order", {"confirmation_token": token})
-        history = await session.call_tool("list_orders", {})
-        return first, reused, history
+        preview = await _preview_with_cart(session)
+        confirm = await session.call_tool(
+            "confirm_order",
+            {"preview_id": preview.structured_content["preview_id"], "stage": "ordinary"},
+        )
+        place = await session.call_tool("place_order", {"confirmation_token": leaked_token})
+        return confirm, place
 
-    first, reused, history = _run_flow(app, TOKEN_ALICE, flow)
-    assert first.is_error is False
-    assert reused.is_error is True
-    error = reused.structured_content["error"]
-    assert error["code"] == "conflict"
-    assert error["backend_code"] == "CONFIRMATION_ALREADY_USED"
-    assert error["upstream_status"] == 409
-    assert history.structured_content["total"] == 1
-    assert len(commerce_api.orders[TOKEN_ALICE]) == 1
+    confirm, place = _run_flow(app, TOKEN_ALICE, flow)
+    for result in (confirm, place):
+        assert result.is_error is True
+        assert result.structured_content["error"]["code"] == "confirmation_required"
+        assert "trusted Genie" in result.structured_content["error"]["message"]
+        serialized = result.model_dump_json()
+        assert leaked_token not in serialized
+        assert leaked_order["order_id"] not in serialized
+        assert "confirmation_token" not in serialized
+    assert _confirm_posts(commerce_api) == []
+    assert _order_posts(commerce_api) == []
+
+
+def test_confirm_and_place_never_make_unexpected_upstream_requests(app_factory, commerce_api):
+    app = app_factory(order_placement_enabled=True)
+
+    async def flow(session):
+        preview = await _preview_with_cart(session)
+        results = [
+            await session.call_tool(
+                "confirm_order",
+                {"preview_id": preview.structured_content["preview_id"], "stage": "ordinary"},
+            ),
+            await session.call_tool(
+                "confirm_order",
+                {"preview_id": preview.structured_content["preview_id"], "stage": "high_value"},
+            ),
+            await session.call_tool("place_order", {}),
+            await session.call_tool("place_order", {"confirmation_token": str(uuid4())}),
+        ]
+        return results
+
+    results = _run_flow(app, TOKEN_ALICE, flow)
+    assert all(result.is_error is True for result in results)
+    assert _confirm_posts(commerce_api) == []
+    assert _order_posts(commerce_api) == []
+    assert commerce_api.orders == {}
+    for result in results:
+        serialized = result.model_dump_json()
+        assert "confirmation_token" not in serialized
+        assert TOKEN_ALICE not in serialized
 
 
 def test_get_order_status_returns_backend_tracking(app_factory, commerce_api):
+    order = commerce_api.seed_order(TOKEN_ALICE, total="360.00")
     app = app_factory()
-
-    async def flow(session):
-        preview, confirmation = await _prepared_confirm(session)
-        placed = await session.call_tool(
-            "place_order",
-            {"confirmation_token": confirmation.structured_content["confirmation_token"]},
-        )
-        order_id = placed.structured_content["order_id"]
-        status = await session.call_tool("get_order_status", {"order_id": order_id})
-        return order_id, status
-
-    order_id, status = _run_flow(app, TOKEN_ALICE, flow)
-    assert status.is_error is False
-    data = status.structured_content
-    assert data["order_id"] == order_id
+    result = call_tools(app, TOKEN_ALICE, ("get_order_status", {"order_id": order["order_id"]}))
+    assert result.is_error is False
+    data = result.structured_content
+    assert data["order_id"] == order["order_id"]
     assert data["status"] == "PLACED"
     assert data["current_status"] == "PLACED"
     assert data["simulated"] is True
@@ -498,7 +340,7 @@ def test_get_order_status_returns_backend_tracking(app_factory, commerce_api):
     assert data["currency"] == "INR"
     assert data["completed_stages"] == ["PLACED"]
     assert data["status_timeline"][0]["status"] == "PLACED"
-    requests = commerce_api.token_requests("GET", f"/api/orders/{order_id}/tracking")
+    requests = commerce_api.token_requests("GET", f"/api/orders/{order['order_id']}/tracking")
     assert len(requests) == 1
     assert requests[0].headers["authorization"] == f"Bearer {TOKEN_ALICE}"
 
@@ -507,72 +349,62 @@ def test_get_order_status_rejects_invalid_identifier(app_factory, commerce_api):
     app = app_factory()
     result = call_tools(app, TOKEN_ALICE, ("get_order_status", {"order_id": "bad-id"}))
     assert result.is_error is True
-    assert commerce_api.requests[0].url.path == "/api/auth/me"
+    paths = [request.url.path for request in commerce_api.requests]
+    assert paths and all(path == "/api/auth/me" for path in paths)
+
+
+def test_cross_user_order_access_is_rejected(app_factory, commerce_api):
+    order = commerce_api.seed_order(TOKEN_ALICE)
+    bob_results = call_tools(
+        app_factory(),
+        TOKEN_BOB,
+        ("get_order_status", {"order_id": order["order_id"]}),
+        ("list_orders", {}),
+    )
+    status, history = bob_results
+    assert status.is_error is True
+    assert status.structured_content["error"]["code"] == "resource_not_found"
+    assert status.structured_content["error"]["backend_code"] == "order_not_found"
+    assert history.is_error is False
+    assert history.structured_content["total"] == 0
+    assert TOKEN_ALICE not in status.model_dump_json()
 
 
 def test_order_history_and_pagination(app_factory, commerce_api):
+    now = datetime.now(UTC)
+    older = commerce_api.seed_order(
+        TOKEN_ALICE,
+        total="180.00",
+        placed_at=now - timedelta(hours=1),
+    )
+    newer = commerce_api.seed_order(TOKEN_ALICE, total="360.00", placed_at=now)
     app = app_factory()
-
-    async def flow(session):
-        first_placed = None
-        for quantity in (1, 2):
-            _, confirmation = await _prepared_confirm(session, quantity=quantity)
-            placed = await session.call_tool(
-                "place_order",
-                {"confirmation_token": confirmation.structured_content["confirmation_token"]},
-            )
-            first_placed = first_placed or placed.structured_content["order_id"]
-        page = await session.call_tool("list_orders", {"page": 1, "page_size": 1})
-        default = await session.call_tool("list_orders", {})
-        return first_placed, page, default
-
-    first_placed, page, default = _run_flow(app, TOKEN_ALICE, flow)
+    results = call_tools(
+        app,
+        TOKEN_ALICE,
+        ("list_orders", {"page": 1, "page_size": 1}),
+        ("list_orders", {}),
+    )
+    page, default = results
     assert page.is_error is False
     data = page.structured_content
     assert data["total"] == 2
     assert data["page"] == 1
     assert data["page_size"] == 1
     assert len(data["items"]) == 1
-    assert data["items"][0]["order_id"]
+    assert data["items"][0]["order_id"] == newer["order_id"]
     assert data["items"][0]["restaurant_id"] == "R001"
     assert data["items"][0]["status"] == "PLACED"
-    assert data["items"][0]["total"] in {"180.00", "360.00"}
+    assert data["items"][0]["total"] == "360.00"
     assert data["items"][0]["currency"] == "INR"
     assert data["items"][0]["created_at"]
     assert default.structured_content["page"] == 1
     assert default.structured_content["page_size"] == 20
-    assert len(default.structured_content["items"]) == 2
-    assert first_placed in {item["order_id"] for item in default.structured_content["items"]}
+    assert {item["order_id"] for item in default.structured_content["items"]} == {
+        older["order_id"],
+        newer["order_id"],
+    }
     requests = commerce_api.token_requests("GET", "/api/orders")
     assert requests[0].url.params["page"] == "1"
     assert requests[0].url.params["page_size"] == "1"
     assert "user_id" not in requests[0].url.params
-
-
-def test_cross_user_order_access_is_rejected(app_factory, commerce_api):
-    app = app_factory()
-
-    async def flow(session):
-        preview, confirmation = await _prepared_confirm(session)
-        token = confirmation.structured_content["confirmation_token"]
-        placed = await session.call_tool("place_order", {"confirmation_token": token})
-        return placed.structured_content["order_id"], token
-
-    order_id, token = _run_flow(app, TOKEN_ALICE, flow)
-    bob_app = app_factory()
-    bob_status, bob_history, bob_place = call_tools(
-        bob_app,
-        TOKEN_BOB,
-        ("get_order_status", {"order_id": order_id}),
-        ("list_orders", {}),
-        ("place_order", {"confirmation_token": token}),
-    )
-    assert bob_status.is_error is True
-    assert bob_status.structured_content["error"]["code"] == "resource_not_found"
-    assert bob_status.structured_content["error"]["backend_code"] == "order_not_found"
-    assert bob_history.structured_content["total"] == 0
-    assert bob_place.is_error is True
-    assert bob_place.structured_content["error"]["code"] == "conflict"
-    assert bob_place.structured_content["error"]["backend_code"] == "CONFIRMATION_NOT_FOUND"
-    assert len(commerce_api.orders[TOKEN_ALICE]) == 1
-    assert commerce_api.orders.get(TOKEN_BOB, []) == []
