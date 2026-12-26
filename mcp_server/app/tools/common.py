@@ -17,6 +17,9 @@ from app.core.errors import (
 )
 
 IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+UUID_PATTERN = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 
 async def commerce_request(
@@ -61,6 +64,12 @@ def validate_identifier(value: str, kind: str) -> str:
     if not isinstance(value, str) or not IDENTIFIER_PATTERN.fullmatch(value):
         raise ValidationError(f"Invalid {kind} ID. Use an ID returned by the discovery tools.")
     return quote(value, safe="")
+
+
+def validate_uuid(value: str, kind: str) -> str:
+    if not isinstance(value, str) or not UUID_PATTERN.fullmatch(value):
+        raise ValidationError(f"Invalid {kind} ID. Use the exact ID returned by the previous tool.")
+    return value.lower()
 
 
 def clean_params(values: dict[str, Any]) -> dict[str, Any]:

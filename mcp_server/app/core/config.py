@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     mcp_port: int = Field(default=8001, ge=1, le=65535)
     commerce_api_base_url: str = "http://localhost:8000"
     commerce_api_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    order_placement_enabled: bool = False
 
     @field_validator("mcp_host")
     @classmethod

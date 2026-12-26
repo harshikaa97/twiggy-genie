@@ -11,8 +11,10 @@ from starlette.responses import JSONResponse, Response
 from app.clients.commerce import CommerceApiClient
 from app.core.auth import AuthenticationMiddleware
 from app.core.config import Settings, get_settings
+from app.tools.cart import register_cart_tools
 from app.tools.diagnostics import register_diagnostics_tools
 from app.tools.discovery import register_discovery_tools
+from app.tools.orders import register_order_tools
 from app.tools.profile import register_profile_tools
 
 SERVICE_NAME = "twiggy-genie-mcp"
@@ -29,6 +31,8 @@ def create_mcp_server(settings: Settings) -> MCPServer:
     register_diagnostics_tools(server)
     register_profile_tools(server)
     register_discovery_tools(server)
+    register_cart_tools(server)
+    register_order_tools(server)
 
     @server.custom_route("/health", methods=["GET"], name="health")
     async def health(request: Request) -> Response:

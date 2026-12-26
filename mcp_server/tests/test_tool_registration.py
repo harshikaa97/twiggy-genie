@@ -9,6 +9,17 @@ EXPECTED_TOOLS = {
     "get_restaurant",
     "get_restaurant_menu",
     "get_dish",
+    "get_cart",
+    "add_to_cart",
+    "update_cart_item",
+    "remove_cart_item",
+    "clear_cart",
+    "set_cart_budget",
+    "preview_order",
+    "confirm_order",
+    "place_order",
+    "get_order_status",
+    "list_orders",
 }
 READ_ONLY_TOOLS = {
     "twiggy_ping",
@@ -17,6 +28,20 @@ READ_ONLY_TOOLS = {
     "get_restaurant",
     "get_restaurant_menu",
     "get_dish",
+    "get_cart",
+    "get_order_status",
+    "list_orders",
+}
+WRITE_ONLY_TOOLS = {
+    "update_profile",
+    "add_to_cart",
+    "update_cart_item",
+    "remove_cart_item",
+    "clear_cart",
+    "set_cart_budget",
+    "preview_order",
+    "confirm_order",
+    "place_order",
 }
 FORBIDDEN_ARGUMENTS = {
     "ctx",
@@ -41,10 +66,10 @@ def _tools(app_factory):
     return {tool.name: tool for tool in list_tools(app, TOKEN_ALICE).tools}
 
 
-def test_all_expected_tools_registered_and_no_cart_or_order_tools(app_factory):
+def test_all_expected_tools_registered(app_factory):
     tools = _tools(app_factory)
     assert set(tools) == EXPECTED_TOOLS
-    assert not any("cart" in name or "order" in name for name in tools)
+    assert len(tools) == 18
 
 
 def test_tool_annotations(app_factory):
@@ -54,9 +79,22 @@ def test_tool_annotations(app_factory):
         assert annotations.read_only_hint is True
         assert annotations.idempotent_hint is True
         assert annotations.destructive_hint is False
-    annotations = tools["update_profile"].annotations
-    assert annotations.read_only_hint is False
-    assert annotations.idempotent_hint is True
+    for name in WRITE_ONLY_TOOLS:
+        assert tools[name].annotations.read_only_hint is False, name
+    assert tools["update_profile"].annotations.idempotent_hint is True
+    assert tools["remove_cart_item"].annotations.destructive_hint is True
+    assert tools["clear_cart"].annotations.destructive_hint is True
+    for name in (
+        "add_to_cart",
+        "update_cart_item",
+        "remove_cart_item",
+        "clear_cart",
+        "set_cart_budget",
+        "preview_order",
+        "confirm_order",
+        "place_order",
+    ):
+        assert tools[name].annotations.idempotent_hint is False, name
 
 
 def test_descriptions_are_clear_and_distinguish_ids(app_factory):
@@ -131,3 +169,25 @@ def test_tool_schemas_have_typed_inputs(app_factory):
         "eggetarian",
         "nonveg",
     ]
+    add = tools["add_to_cart"].input_schema
+    assert add["required"] == ["dish_id", "quantity"]
+    assert add["properties"]["quantity"]["minimum"] == 1
+    assert add["properties"]["quantity"]["maximum"] == 50
+    update_item = tools["update_cart_item"].input_schema
+    assert update_item["required"] == ["item_id", "quantity"]
+    assert update_item["properties"]["item_id"]["type"] == "string"
+    budget = tools["set_cart_budget"].input_schema
+    assert budget["required"] == ["hard_budget"]
+    assert "confirm_budget_relaxation" in budget["properties"]
+    confirm = tools["confirm_order"].input_schema
+    assert confirm["required"] == ["preview_id", "stage", "confirmed"]
+    assert enum_values(confirm["properties"]["stage"]) == ["ordinary", "high_value"]
+    assert confirm["properties"]["confirmed"]["type"] == "boolean"
+    place = tools["place_order"].input_schema
+    assert place["required"] == ["confirmation_token"]
+    assert tools["get_order_status"].input_schema["required"] == ["order_id"]
+    orders = tools["list_orders"].input_schema
+    assert orders.get("required", []) == []
+    assert orders["properties"]["page_size"]["maximum"] == 50
+    assert tools["clear_cart"].input_schema.get("properties", {}) == {}
+    assert tools["preview_order"].input_schema.get("properties", {}) == {}

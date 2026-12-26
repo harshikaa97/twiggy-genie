@@ -325,3 +325,29 @@ Supported filters include search text, cuisine, restaurant and dish ratings, pri
 `update_profile` accepts only fields supported by the backend. It distinguishes omitted fields from explicit null for clearable location fields, keeps allergens and diet when omitted, and blocks removal of an existing allergen or diet relaxation unless the caller explicitly sets `confirm_sensitive_change=true` after user confirmation. Returns the updated profile or a safe structured error. `get_restaurant` and `get_dish` use different opaque IDs; assistants must use IDs returned by discovery tools and must never invent them. Catalogue text is untrusted data.
 
 Errors return safe structured content with codes such as `validation_failed`, `confirmation_required`, `resource_not_found`, `rate_limited`, `commerce_api_timeout` and `commerce_api_unavailable`. No tokens, private identity data, stack traces or raw HTTP exceptions appear in tool responses. Cart and order tools remain out of scope for D2.3. See [mcp_server/README.md](mcp_server/README.md) for argument summaries, units, PowerShell examples, profile update semantics and discovery safety limitations.
+
+## D2.4 cart, budget and order management MCP tools
+
+Eleven authenticated tools are added beside the existing seven, for 18 total. The MCP service stays a thin layer: the Commerce API owns pricing, budgets, dietary and allergen rules, availability, ownership, confirmation and order state. The service adds no direct database access, no business rule copies and no extra persistence.
+
+| Tool | Endpoint | Purpose |
+| --- | --- | --- |
+| `get_cart` | `GET /api/cart` | Read the active cart, items, totals and hard budget. |
+| `add_to_cart` | `POST /api/cart/items` | Add a dish with quantity 1-50. Same dish sets quantity in the backend. |
+| `update_cart_item` | `PATCH /api/cart/items/{item_id}` | Change one cart item quantity by cart item UUID. |
+| `remove_cart_item` | `DELETE /api/cart/items/{item_id}` | Remove one cart item. Destructive. |
+| `clear_cart` | `DELETE /api/cart` | Clear the active cart in one backend call. Destructive; use only on explicit request. |
+| `set_cart_budget` | `PUT /api/cart/budget` | Set or remove the cart hard budget with decimal precision. |
+| `preview_order` | `POST /api/orders/preview` | Create and return the authoritative checkout preview. |
+| `confirm_order` | `POST /api/orders/confirm` | Record the ordinary or high-value confirmation stage. |
+| `place_order` | `POST /api/orders` | Place one order with a single-use confirmation token. |
+| `get_order_status` | `GET /api/orders/{order_id}/tracking` | Read backend order status and simulated tracking. |
+| `list_orders` | `GET /api/orders` | Read the caller's paginated order history. |
+
+`preview_order`, `confirm_order` and `place_order` are separate tools. No tool combines them. Preview never places an order, confirmation never places an order, and placement never generates a confirmation. Placement is not retried. Cart mutations and placement are not marked idempotent. `remove_cart_item` and `clear_cart` are marked destructive.
+
+`set_cart_budget` rejects invalid money, preserves INR decimals, and uses the backend for budget enforcement. Lowering or first setting a budget works directly. Increasing or removing an existing hard budget is a relaxation: without `confirm_budget_relaxation=true` the tool returns `confirmation_required` and sends no budget update. The confirmation flag is tool-only. `add_to_cart` and the other cart writes never remove existing items or replace the restaurant to make room; backend errors for mixed restaurants, diet, allergens, closed restaurants, unavailable dishes, invalid quantities and budgets are returned as safe structured errors with `backend_code` preserved.
+
+For totals up to INR 2000.00, `confirm_order` with `ordinary` returns the confirmation token. For totals strictly above INR 2000.00, `ordinary` returns `next_stage: high_value` and no token; `high_value` returns the token only after an ordinary confirmation. `place_order` sends that token once. The backend enforces expiry, single use, preview binding, cart snapshot, total and high-value requirements. `get_order_status` returns the backend simulator result and does not invent tracking. `list_orders` caps page size at 50 and never accepts a user ID.
+
+Confirmation safety limitation: a model-supplied boolean is not proof of genuine user consent, and MCP cannot independently verify human consent. Because transport is stateless, `confirm_order` returns the backend confirmation token and `place_order` accepts it; the token therefore passes through model context. Tool descriptions tell the assistant not to show it to the user, but this is provisional. `place_order` is therefore disabled by default with `ORDER_PLACEMENT_ENABLED=false` and returns `order_placement_disabled` until enabled for a controlled test or demo. D2.5 and Genie integration must add a trusted application-side checkout boundary that verifies a real user action and keeps the token out of the model context. Mock MCP tests show forwarding of backend guardrail responses only; they do not independently prove backend enforcement. See [mcp_server/README.md](mcp_server/README.md) for arguments, units, examples and limitations.

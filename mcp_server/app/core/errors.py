@@ -57,6 +57,15 @@ class ConfirmationRequiredError(MCPError):
     status_code = 409
 
 
+class OrderPlacementDisabledError(MCPError):
+    code = "order_placement_disabled"
+    default_message = (
+        "Order placement is disabled by configuration until the trusted user-confirmation "
+        "boundary is available."
+    )
+    status_code = 503
+
+
 class RateLimitError(MCPError):
     code = "rate_limited"
     default_message = "Too many requests. Try again later."
