@@ -8,10 +8,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
+import os
+import re
 import secrets
+import socket
 import sys
+import time
 from contextlib import asynccontextmanager
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -66,6 +72,106 @@ class ScenarioFailure(Exception):
     pass
 
 
+_LAST_OPERATION: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "last_operation", default="startup"
+)
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(bearer\s+)[\x21-\x7e]+"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+    re.compile(r"[A-Za-z0-9_-]{32,}"),
+)
+
+
+def mark_operation(label: str) -> None:
+    _LAST_OPERATION.set(label)
+
+
+def last_operation() -> str:
+    return _LAST_OPERATION.get()
+
+
+def sanitize_message(message: str) -> str:
+    text = message.replace("\r", " ").replace("\n", " ").strip()
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub(
+            lambda match: f"{match.group(1)}[redacted]" if match.lastindex else "[redacted]",
+            text,
+        )
+    text = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:200] + ("..." if len(text) > 200 else "")
+
+
+def _describe_single(exc: BaseException) -> str:
+    message = sanitize_message(str(exc))
+    name = type(exc).__name__
+    return f"{name}: {message}" if message else name
+
+
+def describe_exception(exc: BaseException, _seen: set[int] | None = None) -> str:
+    seen = _seen if _seen is not None else set()
+    if id(exc) in seen:
+        return "..."
+    seen.add(id(exc))
+    if isinstance(exc, BaseExceptionGroup):
+        parts: list[str] = []
+        for child in exc.exceptions:
+            part = describe_exception(child, seen)
+            if part not in parts:
+                parts.append(part)
+        return f"{type(exc).__name__}({', '.join(parts[:5])})"
+    chain = [_describe_single(exc)]
+    cause = exc.__cause__
+    if cause is not None and id(cause) not in seen:
+        chain.append(describe_exception(cause, seen))
+    return " <- ".join(chain)
+
+
+def unexpected_failure(exc: BaseException) -> str:
+    return f"unexpected {describe_exception(exc)} during {last_operation()}"
+
+
+def print_environment_diagnostics(args) -> None:
+    proxy_keys = sorted(
+        key
+        for key in os.environ
+        if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+    )
+    print(
+        f"Transport: per-request timeout {args.timeout}s; "
+        f"proxy env vars set: {proxy_keys or 'none'}; trust_env=False"
+    )
+    for url in (args.commerce_url, args.mcp_url):
+        host = urlsplit(url).hostname
+        if not host:
+            continue
+        started = time.monotonic()
+        try:
+            addresses = sorted(
+                {info[4][0] for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)}
+            )
+            print(
+                f"DNS {host}: {', '.join(addresses[:4])} "
+                f"({time.monotonic() - started:.2f}s)"
+            )
+        except OSError as exc:
+            print(f"DNS {host}: failed ({describe_exception(exc)})")
+    for label, url in (("Commerce API", args.commerce_url), ("MCP server", args.mcp_url)):
+        health_url = f"{url.rstrip('/')}/health"
+        started = time.monotonic()
+        try:
+            response = httpx.get(health_url, timeout=args.timeout, trust_env=False)
+            print(
+                f"Health {label}: {response.status_code} "
+                f"({time.monotonic() - started:.2f}s)"
+            )
+        except httpx.RequestError as exc:
+            print(
+                f"Health {label}: failed ({describe_exception(exc)}, "
+                f"{time.monotonic() - started:.2f}s)"
+            )
+
+
 class Report:
     def __init__(self) -> None:
         self.results: list[tuple[str, str, str]] = []
@@ -114,16 +220,24 @@ async def api_request(
     path: str,
     *,
     token: str | None = None,
+    params: dict | None = None,
     json_body: object | None = None,
     expected: int | None = None,
 ) -> httpx.Response:
+    mark_operation(f"Commerce API {method} {path}")
     headers = {"Authorization": f"Bearer {token}"} if token else None
     try:
-        response = await client.request(method, path, headers=headers, json=json_body)
-    except httpx.TimeoutException:
-        raise ScenarioFailure(f"Commerce API {method} {path} timed out") from None
-    except httpx.RequestError:
-        raise ScenarioFailure(f"Commerce API {method} {path} network error") from None
+        response = await client.request(
+            method, path, headers=headers, params=params, json=json_body
+        )
+    except httpx.TimeoutException as exc:
+        raise ScenarioFailure(
+            f"Commerce API {method} {path} timed out ({describe_exception(exc)})"
+        ) from None
+    except httpx.RequestError as exc:
+        raise ScenarioFailure(
+            f"Commerce API {method} {path} network error ({describe_exception(exc)})"
+        ) from None
     if expected is not None and response.status_code != expected:
         raise safe_request_failure(method, path, response)
     return response
@@ -182,16 +296,19 @@ async def create_account(
 @asynccontextmanager
 async def mcp_session(mcp_url: str, token: str, timeout_seconds: float):
     base = mcp_url.rstrip("/")
+    mark_operation(f"MCP connect {base}/mcp")
     async with httpx2.AsyncClient(
         base_url=base,
         headers={"Authorization": f"Bearer {token}"},
         timeout=httpx2.Timeout(timeout_seconds),
         trust_env=False,
     ) as http_client:
+        mark_operation(f"MCP initialize {base}/mcp")
         async with streamable_http_client(f"{base}/mcp", http_client=http_client) as streams:
             async with ClientSession(streams[0], streams[1]) as session:
                 await session.initialize()
                 yield session
+                mark_operation(f"MCP session close {base}/mcp")
 
 
 async def raw_mcp_initialize_status(mcp_url: str, token: str | None, timeout_seconds: float) -> int:
@@ -211,18 +328,34 @@ async def raw_mcp_initialize_status(mcp_url: str, token: str | None, timeout_sec
             "clientInfo": {"name": "live-integration-smoke", "version": "1.0"},
         },
     }
-    async with httpx2.AsyncClient(
-        timeout=httpx2.Timeout(timeout_seconds), trust_env=False
-    ) as client:
-        response = await client.post(f"{mcp_url.rstrip('/')}/mcp", headers=headers, json=body)
-        return response.status_code
+    url = f"{mcp_url.rstrip('/')}/mcp"
+    mark_operation(f"MCP initialize auth check {url}")
+    try:
+        async with httpx2.AsyncClient(
+            timeout=httpx2.Timeout(timeout_seconds), trust_env=False
+        ) as client:
+            response = await client.post(url, headers=headers, json=body)
+            return response.status_code
+    except httpx2.TimeoutException as exc:
+        raise ScenarioFailure(
+            f"MCP auth check {url} timed out ({describe_exception(exc)})"
+        ) from None
+    except httpx2.RequestError as exc:
+        raise ScenarioFailure(
+            f"MCP auth check {url} network error ({describe_exception(exc)})"
+        ) from None
 
 
 async def mcp_call(session: ClientSession, name: str, arguments: dict | None = None):
+    mark_operation(f"MCP tool {name}")
     try:
         return await session.call_tool(name, arguments or {})
-    except Exception as exc:  # noqa: BLE001 - safe type-only failure message
-        raise ScenarioFailure(f"MCP tool {name} request failed ({type(exc).__name__})") from None
+    except BaseException as exc:  # noqa: BLE001 - safe type-only failure message
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+            raise
+        raise ScenarioFailure(
+            f"MCP tool {name} request failed ({describe_exception(exc)})"
+        ) from None
 
 
 def tool_error(result) -> dict:
@@ -308,8 +441,10 @@ async def scenario_authentication(report: Report, state: dict, args) -> None:
         )
     except ScenarioFailure as exc:
         report.fail_scenario(name, str(exc))
-    except Exception as exc:  # noqa: BLE001
-        report.fail_scenario(name, f"unexpected {type(exc).__name__}")
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        report.fail_scenario(name, unexpected_failure(exc))
 
 
 async def scenario_discovery(report: Report, state: dict, args) -> None:
@@ -409,8 +544,10 @@ async def scenario_discovery(report: Report, state: dict, args) -> None:
         )
     except ScenarioFailure as exc:
         report.fail_scenario(name, str(exc))
-    except Exception as exc:  # noqa: BLE001
-        report.fail_scenario(name, f"unexpected {type(exc).__name__}")
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        report.fail_scenario(name, unexpected_failure(exc))
 
 
 async def scenario_cart(report: Report, state: dict, args) -> None:
@@ -575,8 +712,10 @@ async def scenario_cart(report: Report, state: dict, args) -> None:
         )
     except ScenarioFailure as exc:
         report.fail_scenario(name, str(exc))
-    except Exception as exc:  # noqa: BLE001
-        report.fail_scenario(name, f"unexpected {type(exc).__name__}")
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        report.fail_scenario(name, unexpected_failure(exc))
 
 
 async def scenario_checkout_safety(report: Report, state: dict, args) -> None:
@@ -661,8 +800,10 @@ async def scenario_checkout_safety(report: Report, state: dict, args) -> None:
         )
     except ScenarioFailure as exc:
         report.fail_scenario(name, str(exc))
-    except Exception as exc:  # noqa: BLE001
-        report.fail_scenario(name, f"unexpected {type(exc).__name__}")
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        report.fail_scenario(name, unexpected_failure(exc))
 
 
 async def scenario_trusted_checkout(report: Report, state: dict, args) -> None:
@@ -747,8 +888,10 @@ async def scenario_trusted_checkout(report: Report, state: dict, args) -> None:
         )
     except ScenarioFailure as exc:
         report.fail_scenario(name, str(exc))
-    except Exception as exc:  # noqa: BLE001
-        report.fail_scenario(name, f"unexpected {type(exc).__name__}")
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        report.fail_scenario(name, unexpected_failure(exc))
 
 
 async def scenario_tracking(report: Report, state: dict, args) -> None:
@@ -801,8 +944,10 @@ async def scenario_tracking(report: Report, state: dict, args) -> None:
         )
     except ScenarioFailure as exc:
         report.fail_scenario(name, str(exc))
-    except Exception as exc:  # noqa: BLE001
-        report.fail_scenario(name, f"unexpected {type(exc).__name__}")
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        report.fail_scenario(name, unexpected_failure(exc))
 
 
 async def scenario_isolation(report: Report, state: dict, args) -> None:
@@ -859,8 +1004,363 @@ async def scenario_isolation(report: Report, state: dict, args) -> None:
         )
     except ScenarioFailure as exc:
         report.fail_scenario(name, str(exc))
-    except Exception as exc:  # noqa: BLE001
-        report.fail_scenario(name, f"unexpected {type(exc).__name__}")
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        report.fail_scenario(name, unexpected_failure(exc))
+
+
+class _StopMCP(Exception):
+    pass
+
+
+async def _find_compatible_dish(
+    client: httpx.AsyncClient, token: str
+) -> tuple[str, dict]:
+    search = await api_request(
+        client,
+        "GET",
+        "/api/restaurants",
+        token=token,
+        params={"is_open": "true", "sort": "rating", "page_size": 20},
+        expected=200,
+    )
+    restaurants = search.json().get("items", [])
+    for restaurant in restaurants:
+        restaurant_id = restaurant.get("id")
+        if not isinstance(restaurant_id, str) or not restaurant_id:
+            continue
+        menu = await api_request(
+            client,
+            "GET",
+            f"/api/restaurants/{restaurant_id}/menu",
+            token=token,
+            params={"page_size": 50},
+            expected=200,
+        )
+        dishes = menu.json().get("items", [])
+        if dishes:
+            return restaurant_id, dishes[0]
+    raise ScenarioFailure("no compatible dish found for profile")
+
+
+async def _compare_cart(
+    client: httpx.AsyncClient, token: str, label: str, mcp_data: dict
+) -> None:
+    mark_operation(f"Commerce API GET /api/cart after {label}")
+    direct = await api_request(client, "GET", "/api/cart", token=token, expected=200)
+    direct_data = direct.json()
+    mcp_cmp = dict(mcp_data)
+    direct_cmp = dict(direct_data)
+    if mcp_data.get("items") == [] and direct_data.get("items") == []:
+        # The backend creates a temporary empty cart per GET without committing it,
+        # so cart_id differs between two empty-cart reads for the same user.
+        mcp_cmp.pop("cart_id", None)
+        direct_cmp.pop("cart_id", None)
+    match = mcp_cmp == direct_cmp
+    print(
+        f"COMPARE {label}: MCP result vs direct GET /api/cart -> "
+        f"{'MATCH' if match else 'MISMATCH'}"
+    )
+    if not match:
+        diff_keys = sorted(
+            key
+            for key in set(mcp_cmp) | set(direct_cmp)
+            if mcp_cmp.get(key) != direct_cmp.get(key)
+        )
+        print(f"  differing keys: {diff_keys}")
+        for key in diff_keys[:6]:
+            mcp_value = repr(mcp_cmp.get(key))[:120]
+            direct_value = repr(direct_cmp.get(key))[:120]
+            print(f"  {key}: MCP={mcp_value} direct={direct_value}")
+        raise ScenarioFailure(f"{label} result differs from direct GET /api/cart")
+
+
+async def run_focused_cart(args) -> int:
+    print("Focused cart production test")
+    print(f"Commerce API: {args.commerce_url}")
+    print(f"MCP server: {args.mcp_url}")
+    print_environment_diagnostics(args)
+    failures = 0
+    mcp_failed = False
+    client = httpx.AsyncClient(
+        base_url=args.commerce_url,
+        timeout=httpx.Timeout(args.timeout),
+        trust_env=False,
+    )
+    try:
+        try:
+            mark_operation("Commerce API authentication (account A)")
+            user_a = await create_account(
+                client, "focus-a", city="Pune", diet="veg", name_prefix="Focused A"
+            )
+            print("PASS Authentication: disposable account signup/login/me")
+            mark_operation("Commerce API profile setup (account A)")
+            await api_request(
+                client,
+                "PATCH",
+                "/api/profile",
+                token=user_a["token"],
+                json_body={
+                    "city": "Pune",
+                    "diet": "veg",
+                    "latitude": 18.5204,
+                    "longitude": 73.8567,
+                },
+                expected=200,
+            )
+            restaurant_id, dish = await _find_compatible_dish(client, user_a["token"])
+            dish_id = dish.get("id")
+            require(isinstance(dish_id, str) and bool(dish_id), "missing dish ID")
+            price = decimal_value(dish.get("price"), "dish price")
+            budget_text = money(price * 3)
+            print(
+                f"PASS Direct discovery: restaurant {restaurant_id}, "
+                f"dish {dish_id}, price {money(price)}"
+            )
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            detail = str(exc) if isinstance(exc, ScenarioFailure) else describe_exception(exc)
+            print(f"FAIL Setup: {detail} during {last_operation()}")
+            return 1
+
+        async def step_mcp(label: str, operation) -> tuple[bool, dict | None]:
+            mark_operation(f"MCP tool {label}")
+            try:
+                value = await operation()
+                require(isinstance(value, dict), f"{label} returned no structured object")
+                print(f"PASS MCP {label}")
+                return True, value
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                detail = (
+                    str(exc) if isinstance(exc, ScenarioFailure) else describe_exception(exc)
+                )
+                print(f"FAIL MCP {label}: {detail} during {last_operation()}")
+                return False, None
+
+        token_a = user_a["token"]
+        item_ids: dict[str, str] = {}
+
+        try:
+            async with mcp_session(args.mcp_url, token_a, args.timeout) as session:
+                print("PASS MCP initialize")
+
+                async def step_get_cart_empty() -> dict:
+                    cart = tool_success(await mcp_call(session, "get_cart"), "get_cart")
+                    await _validate_empty_cart(cart, client, token_a)
+                    return cart
+
+                async def step_set_budget() -> dict:
+                    cart = tool_success(
+                        await mcp_call(
+                            session, "set_cart_budget", {"hard_budget": budget_text}
+                        ),
+                        "set_cart_budget",
+                    )
+                    await _validate_budget_cart(cart, budget_text, client, token_a)
+                    return cart
+
+                async def step_add_item() -> dict:
+                    cart = tool_success(
+                        await mcp_call(
+                            session,
+                            "add_to_cart",
+                            {"dish_id": dish_id, "quantity": 1},
+                        ),
+                        "add_to_cart",
+                    )
+                    item = cart.get("items", [{}])[0]
+                    item_id = item.get("item_id")
+                    require(isinstance(item_id, str), "cart item ID missing")
+                    item_ids["id"] = item_id
+                    await _validate_added_cart(cart, item_id, dish_id, client, token_a)
+                    return cart
+
+                async def step_get_cart_item() -> dict:
+                    cart = tool_success(await mcp_call(session, "get_cart"), "get_cart")
+                    await _validate_cart_item(cart, item_ids["id"], 1, client, token_a)
+                    return cart
+
+                async def step_update_item() -> dict:
+                    item_id = item_ids["id"]
+                    cart = tool_success(
+                        await mcp_call(
+                            session,
+                            "update_cart_item",
+                            {"item_id": item_id, "quantity": 2},
+                        ),
+                        "update_cart_item",
+                    )
+                    await _validate_cart_item(cart, item_id, 2, client, token_a)
+                    return cart
+
+                async def step_remove_item() -> dict:
+                    item_id = item_ids["id"]
+                    cart = tool_success(
+                        await mcp_call(session, "remove_cart_item", {"item_id": item_id}),
+                        "remove_cart_item",
+                    )
+                    await _validate_removed_cart(cart, client, token_a)
+                    return cart
+
+                for label, operation in (
+                    ("get_cart", step_get_cart_empty),
+                    ("set_cart_budget", step_set_budget),
+                    ("add_to_cart", step_add_item),
+                    ("get_cart", step_get_cart_item),
+                    ("update_cart_item", step_update_item),
+                    ("remove_cart_item", step_remove_item),
+                ):
+                    ok, _ = await step_mcp(label, operation)
+                    if not ok:
+                        raise _StopMCP
+        except _StopMCP:
+            failures += 1
+            mcp_failed = True
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            detail = str(exc) if isinstance(exc, ScenarioFailure) else describe_exception(exc)
+            print(f"FAIL MCP session: {detail} during {last_operation()}")
+            failures += 1
+            mcp_failed = True
+
+        try:
+            mark_operation("Commerce API authentication (account B)")
+            user_b = await create_account(
+                client, "focus-b", city="Pune", diet="veg", name_prefix="Focused B"
+            )
+            mark_operation("Commerce API profile setup (account B)")
+            await api_request(
+                client,
+                "PATCH",
+                "/api/profile",
+                token=user_b["token"],
+                json_body={
+                    "city": "Pune",
+                    "diet": "veg",
+                    "latitude": 18.5204,
+                    "longitude": 73.8567,
+                },
+                expected=200,
+            )
+            token_b = user_b["token"]
+            cart = (
+                await api_request(client, "GET", "/api/cart", token=token_b, expected=200)
+            ).json()
+            require(cart.get("items") == [], "new direct cart is not empty")
+            print("PASS Direct get_cart")
+            budget = (
+                await api_request(
+                    client,
+                    "PUT",
+                    "/api/cart/budget",
+                    token=token_b,
+                    json_body={"hard_budget": budget_text},
+                    expected=200,
+                )
+            ).json()
+            require(budget.get("hard_budget") == budget_text, "direct budget mismatch")
+            print("PASS Direct set_cart_budget")
+            added = (
+                await api_request(
+                    client,
+                    "POST",
+                    "/api/cart/items",
+                    token=token_b,
+                    json_body={"dish_id": dish_id, "quantity": 1},
+                    expected=201,
+                )
+            ).json()
+            require(len(added.get("items", [])) == 1, "direct cart did not contain one item")
+            item_id_b = added["items"][0].get("item_id")
+            require(isinstance(item_id_b, str), "direct cart item ID missing")
+            print("PASS Direct add_to_cart")
+            got = (
+                await api_request(client, "GET", "/api/cart", token=token_b, expected=200)
+            ).json()
+            require(
+                len(got.get("items", [])) == 1
+                and got["items"][0].get("item_id") == item_id_b,
+                "direct get_cart mismatch",
+            )
+            print("PASS Direct get_cart")
+            updated = (
+                await api_request(
+                    client,
+                    "PATCH",
+                    f"/api/cart/items/{item_id_b}",
+                    token=token_b,
+                    json_body={"quantity": 2},
+                    expected=200,
+                )
+            ).json()
+            require(updated["items"][0].get("quantity") == 2, "direct quantity mismatch")
+            print("PASS Direct update_cart_item")
+            removed = (
+                await api_request(
+                    client,
+                    "DELETE",
+                    f"/api/cart/items/{item_id_b}",
+                    token=token_b,
+                    expected=200,
+                )
+            ).json()
+            require(removed.get("items") == [], "direct cart not empty after remove")
+            print("PASS Direct remove_cart_item")
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            detail = str(exc) if isinstance(exc, ScenarioFailure) else describe_exception(exc)
+            print(f"FAIL Direct Commerce API flow: {detail} during {last_operation()}")
+            failures += 1
+    finally:
+        await client.aclose()
+    print(
+        f"Focused summary: MCP {'FAIL' if mcp_failed else 'PASS'}, "
+        f"failures {failures}"
+    )
+    return 1 if failures else 0
+
+
+async def _validate_empty_cart(cart: dict, client, token: str) -> None:
+    require(cart.get("items") == [], "new user cart is not empty")
+    await _compare_cart(client, token, "get_cart", cart)
+
+
+async def _validate_budget_cart(
+    cart: dict, budget_text: str, client, token: str
+) -> None:
+    require(cart.get("hard_budget") == budget_text, "hard budget was not stored by the backend")
+    await _compare_cart(client, token, "set_cart_budget", cart)
+
+
+async def _validate_added_cart(
+    cart: dict, item_id: str | None, dish_id: str, client, token: str
+) -> None:
+    require(len(cart.get("items", [])) == 1, "cart does not contain one item")
+    require(isinstance(item_id, str), "cart item ID missing")
+    require(cart["items"][0].get("dish_id") == dish_id, "cart item dish mismatch")
+    require(cart["items"][0].get("quantity") == 1, "cart item quantity mismatch")
+    await _compare_cart(client, token, "add_to_cart", cart)
+
+
+async def _validate_cart_item(
+    cart: dict, item_id: str, quantity: int, client, token: str
+) -> None:
+    items = cart.get("items", [])
+    require(len(items) == 1, "cart does not contain one item")
+    require(items[0].get("item_id") == item_id, "cart item ID mismatch")
+    require(items[0].get("quantity") == quantity, "cart item quantity mismatch")
+    await _compare_cart(client, token, f"cart quantity {quantity}", cart)
+
+
+async def _validate_removed_cart(cart: dict, client, token: str) -> None:
+    require(cart.get("items") == [], "cart is not empty after remove")
+    await _compare_cart(client, token, "remove_cart_item", cart)
 
 
 async def run(args) -> int:
@@ -868,6 +1368,7 @@ async def run(args) -> int:
     state: dict = {}
     print(f"Commerce API: {args.commerce_url}")
     print(f"MCP server: {args.mcp_url}")
+    print_environment_diagnostics(args)
     scenarios = [
         scenario_authentication,
         scenario_discovery,
@@ -909,9 +1410,16 @@ def main(argv: list[str] | None = None) -> int:
         default=15.0,
         help="Bounded per-request timeout in seconds (default 15)",
     )
+    parser.add_argument(
+        "--focused-cart",
+        action="store_true",
+        help="Run only the focused production cart test with direct API comparison",
+    )
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.focused_cart:
+        return asyncio.run(run_focused_cart(args))
     return asyncio.run(run(args))
 
 
