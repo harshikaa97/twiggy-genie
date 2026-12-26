@@ -614,6 +614,28 @@ guardrails prove correct forwarding of backend error responses only; they do
 not independently prove backend enforcement. Backend confirmation, expiry,
 replay and placement behaviour is covered by the backend test suite.
 
+## Live integration smoke test
+
+Run this against a running Commerce API and MCP server. It uses real HTTP
+services, creates disposable accounts and does not print credentials or
+confirmation tokens.
+
+From the `mcp_server` directory:
+
+```powershell
+..\.venv\Scripts\python.exe -m scripts.live_integration_smoke
+```
+
+Optional arguments:
+
+```powershell
+..\.venv\Scripts\python.exe -m scripts.live_integration_smoke --commerce-url http://127.0.0.1:8000 --mcp-url http://127.0.0.1:8001 --timeout 15
+```
+
+The script checks authentication, the discovery journey, the cart journey,
+checkout safety, the trusted checkout contract, order tracking and user
+isolation. It exits non-zero if any scenario fails.
+
 ## Docker
 
 Build from the repository root:
