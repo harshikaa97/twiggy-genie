@@ -10,6 +10,8 @@ RUN python -m pip install --no-cache-dir -r requirements.txt
 
 COPY mcp_server/ .
 
+RUN python -c "import httpx, mcp, pydantic, pydantic_settings, starlette, uvicorn; import app.main"
+
 ENV MCP_HOST=0.0.0.0 \
     MCP_PORT=8001
 EXPOSE 8001
