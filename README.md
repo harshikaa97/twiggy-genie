@@ -273,7 +273,7 @@ Before deployment, record the current migration head and image version. Roll bac
 
 ## D2.1 MCP server foundation
 
-`mcp_server/` is an independently runnable MCP service using the official Python MCP SDK (`mcp==2.4.1`; FastMCP is named `MCPServer` in SDK 2.x). It exposes stateless Streamable HTTP at `/mcp` and an unauthenticated `GET /health`. The only registered tool is the temporary read-only diagnostic `twiggy_ping`. The service uses Pydantic Settings from `mcp_server/.env` (environment variables override) and does not connect to PostgreSQL or the Commerce API. Authentication belongs to D2.2.
+`mcp_server/` is an independently runnable MCP service using the official Python MCP SDK (`mcp==2.4.1`; FastMCP is named `MCPServer` in SDK 2.x). It exposes stateless Streamable HTTP at `/mcp` and a public `GET /health`. Every `/mcp` request requires a Commerce API bearer token, validated through `GET /api/auth/me` with request-scoped identity. The only registered tool is the temporary read-only diagnostic `twiggy_ping`. The service uses Pydantic Settings from `mcp_server/.env` (environment variables override) and does not access PostgreSQL directly.
 
 From the repository root in PowerShell:
 
@@ -305,4 +305,4 @@ docker build -f mcp_server/Dockerfile -t twiggy-genie-mcp .
 docker run --rm -p 8001:8001 twiggy-genie-mcp
 ```
 
-See [mcp_server/README.md](mcp_server/README.md) for configuration variables and details.
+D2.2 adds bearer authentication on every `/mcp` request, a lifecycle-managed asynchronous Commerce API client with request-specific tokens, and structured upstream error mapping. See [mcp_server/README.md](mcp_server/README.md) for configuration, obtaining a token, authenticated MCP requests and security limitations.

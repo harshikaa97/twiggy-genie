@@ -1,5 +1,8 @@
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.context import Context
 from mcp.types import ToolAnnotations
+
+from app.core.auth import current_auth
 
 
 def register_diagnostics_tools(server: MCPServer) -> None:
@@ -10,5 +13,6 @@ def register_diagnostics_tools(server: MCPServer) -> None:
         description="Read-only diagnostic tool. Returns pong and the MCP service name.",
         annotations=ToolAnnotations(readOnlyHint=True),
     )
-    def twiggy_ping() -> dict[str, str]:
+    def twiggy_ping(ctx: Context) -> dict[str, str]:
+        current_auth(ctx)
         return {"status": "pong", "service": "twiggy-genie-mcp"}

@@ -1,11 +1,15 @@
 import logging
+from contextlib import asynccontextmanager
 
+import httpx
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from app.clients.commerce import CommerceApiClient
+from app.core.auth import AuthenticationMiddleware
 from app.core.config import Settings, get_settings
 from app.tools.diagnostics import register_diagnostics_tools
 
@@ -31,7 +35,11 @@ def create_mcp_server(settings: Settings) -> MCPServer:
     return server
 
 
-def create_app(settings: Settings | None = None) -> Starlette:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    commerce_transport: httpx.AsyncBaseTransport | None = None,
+) -> Starlette:
     settings = settings or get_settings()
     server = create_mcp_server(settings)
     app = server.streamable_http_app(
@@ -39,6 +47,25 @@ def create_app(settings: Settings | None = None) -> Starlette:
         stateless_http=True,
         host=settings.mcp_host,
     )
+    base_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(app: Starlette):
+        client = CommerceApiClient(
+            base_url=settings.commerce_api_base_url,
+            timeout_seconds=settings.commerce_api_timeout_seconds,
+            transport=commerce_transport,
+        )
+        await client.start()
+        app.state.commerce_client = client
+        try:
+            async with base_lifespan(app):
+                yield
+        finally:
+            await client.aclose()
+
+    app.router.lifespan_context = lifespan
+    app.add_middleware(AuthenticationMiddleware)
     app.state.mcp_server = server
     app.state.settings = settings
     return app
