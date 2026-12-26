@@ -11,7 +11,7 @@ def register_diagnostics_tools(server: MCPServer) -> None:
     @server.tool(
         name="twiggy_ping",
         description="Read-only diagnostic tool. Returns pong and the MCP service name.",
-        annotations=ToolAnnotations(readOnlyHint=True),
+        annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, destructiveHint=False),
     )
     def twiggy_ping(ctx: Context) -> dict[str, str]:
         current_auth(ctx)

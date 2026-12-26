@@ -51,6 +51,12 @@ class ConflictError(MCPError):
     status_code = 409
 
 
+class ConfirmationRequiredError(MCPError):
+    code = "confirmation_required"
+    default_message = "Explicit user confirmation is required for this change."
+    status_code = 409
+
+
 class RateLimitError(MCPError):
     code = "rate_limited"
     default_message = "Too many requests. Try again later."

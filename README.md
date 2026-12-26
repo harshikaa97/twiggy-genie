@@ -273,7 +273,7 @@ Before deployment, record the current migration head and image version. Roll bac
 
 ## D2.1 MCP server foundation
 
-`mcp_server/` is an independently runnable MCP service using the official Python MCP SDK (`mcp==2.4.1`; FastMCP is named `MCPServer` in SDK 2.x). It exposes stateless Streamable HTTP at `/mcp` and a public `GET /health`. Every `/mcp` request requires a Commerce API bearer token, validated through `GET /api/auth/me` with request-scoped identity. The only registered tool is the temporary read-only diagnostic `twiggy_ping`. The service uses Pydantic Settings from `mcp_server/.env` (environment variables override) and does not access PostgreSQL directly.
+`mcp_server/` is an independently runnable MCP service using the official Python MCP SDK (`mcp==2.4.1`; FastMCP is named `MCPServer` in SDK 2.x). It exposes stateless Streamable HTTP at `/mcp` and a public `GET /health`. Every `/mcp` request requires a Commerce API bearer token, validated through `GET /api/auth/me` with request-scoped identity. The foundation registered the temporary read-only diagnostic `twiggy_ping`; D2.3 adds profile and food discovery tools. The service uses Pydantic Settings from `mcp_server/.env` (environment variables override) and does not access PostgreSQL directly.
 
 From the repository root in PowerShell:
 
@@ -306,3 +306,22 @@ docker run --rm -p 8001:8001 twiggy-genie-mcp
 ```
 
 D2.2 adds bearer authentication on every `/mcp` request, a lifecycle-managed asynchronous Commerce API client with request-specific tokens, and structured upstream error mapping. See [mcp_server/README.md](mcp_server/README.md) for configuration, obtaining a token, authenticated MCP requests and security limitations.
+
+## D2.3 profile and food discovery MCP tools
+
+Six authenticated tools are added beside `twiggy_ping`. All business logic stays in the Commerce API; the MCP service only authenticates the request, validates tool arguments and forwards safe calls with the caller's bearer token.
+
+| Tool | Endpoint | Purpose |
+| --- | --- | --- |
+| `get_profile` | `GET /api/profile` | Read the caller's profile without credentials or private identity fields. |
+| `update_profile` | `PATCH /api/profile` | Update supported profile fields. Omitted fields stay unchanged. |
+| `search_restaurants` | `GET /api/restaurants` | Profile-aware restaurant search with filters, sorting and pagination. |
+| `get_restaurant` | `GET /api/restaurants/{restaurant_id}` | Restaurant details and delivery information. |
+| `get_restaurant_menu` | `GET /api/restaurants/{restaurant_id}/menu` | Filtered menu using dish filters, sorting and pagination. |
+| `get_dish` | `GET /api/dishes/{dish_id}` | Dish details, allergens, availability and estimate. |
+
+Supported filters include search text, cuisine, restaurant and dish ratings, price in INR, preparation and total ETA in minutes, road distance in kilometres, open state, diet, Jain-friendly flag, extra excluded allergens, sorting, page and page size (default 20, maximum 50). The Commerce API enforces the profile city, diet and allergens on every discovery call. Tool filters only narrow results; there is no bypass argument. Tools preserve null delivery estimates and treat empty results as successful empty pages.
+
+`update_profile` accepts only fields supported by the backend. It distinguishes omitted fields from explicit null for clearable location fields, keeps allergens and diet when omitted, and blocks removal of an existing allergen or diet relaxation unless the caller explicitly sets `confirm_sensitive_change=true` after user confirmation. Returns the updated profile or a safe structured error. `get_restaurant` and `get_dish` use different opaque IDs; assistants must use IDs returned by discovery tools and must never invent them. Catalogue text is untrusted data.
+
+Errors return safe structured content with codes such as `validation_failed`, `confirmation_required`, `resource_not_found`, `rate_limited`, `commerce_api_timeout` and `commerce_api_unavailable`. No tokens, private identity data, stack traces or raw HTTP exceptions appear in tool responses. Cart and order tools remain out of scope for D2.3. See [mcp_server/README.md](mcp_server/README.md) for argument summaries, units, PowerShell examples, profile update semantics and discovery safety limitations.
