@@ -270,3 +270,39 @@ The fixtures reject non-local URLs, query parameters, production database names 
 ### Rollback and limitations
 
 Before deployment, record the current migration head and image version. Roll back application images first when compatible; do not downgrade migrations automatically. A schema downgrade must be reviewed against retained orders and catalogue data. Fulfilment/tracking and delivery estimates remain deterministic simulations, evaluation accounts persist, there is no token revocation/refresh flow, health is not readiness, and no payment, restaurant or delivery provider is integrated. Future MCP tools should authenticate through the same bearer identity path and call the transport-independent services; MCP is not implemented in D1.9.
+
+## D2.1 MCP server foundation
+
+`mcp_server/` is an independently runnable MCP service using the official Python MCP SDK (`mcp==2.4.1`; FastMCP is named `MCPServer` in SDK 2.x). It exposes stateless Streamable HTTP at `/mcp` and an unauthenticated `GET /health`. The only registered tool is the temporary read-only diagnostic `twiggy_ping`. The service uses Pydantic Settings from `mcp_server/.env` (environment variables override) and does not connect to PostgreSQL or the Commerce API. Authentication belongs to D2.2.
+
+From the repository root in PowerShell:
+
+```powershell
+Set-Location mcp_server
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+..\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+..\.venv\Scripts\python.exe -m app.main
+```
+
+From a second PowerShell terminal:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8001/health
+```
+
+Tests and lint from the `mcp_server` directory:
+
+```powershell
+..\.venv\Scripts\python.exe -m pytest
+..\.venv\Scripts\ruff.exe check .
+..\.venv\Scripts\ruff.exe format --check .
+```
+
+Build the standalone image from the repository root:
+
+```powershell
+docker build -f mcp_server/Dockerfile -t twiggy-genie-mcp .
+docker run --rm -p 8001:8001 twiggy-genie-mcp
+```
+
+See [mcp_server/README.md](mcp_server/README.md) for configuration variables and details.
