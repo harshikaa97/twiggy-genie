@@ -1,370 +1,522 @@
-# twiggy-genie
-AI-powered food ordering platform with authenticated MCP tools, constraint-aware recommendations and safe conversational checkout.
+# Twiggy Genie
 
-## Local backend (PowerShell, Python 3.13)
+Twiggy Genie is an AI food-ordering platform for Indian cities. It combines:
 
-From the repository root with the existing virtual environment:
+- A Next.js web app with an authenticated chat assistant ("Genie").
+- A FastAPI Commerce API that owns accounts, profiles, catalogue discovery, cart, budgets, checkout, confirmations and simulated order tracking.
+- A standalone MCP server that exposes 18 authenticated tools to the assistant.
+- A PostgreSQL database managed by Alembic migrations.
+
+The assistant uses an OpenAI-compatible LLM. All food, cart and order rules stay in the Commerce API. Deterministic guardrails enforce diet, allergen, availability, budget, confirmation and ownership rules without an LLM.
+
+> **Status note:** The repository is under active work for a competition submission. The production chat integration is being debugged. This document describes the code that is present in the repository now. It does not claim that the deployment is fully working.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the architecture diagram and design boundaries.
+
+---
+
+## Three-layer architecture
+
+| Layer | Path | Technology | Role |
+| --- | --- | --- | --- |
+| Frontend / agent | `frontend/` | Next.js 15, React 19, TypeScript, Tailwind CSS, Vitest | Login, signup, profile, chat workspace, cart, trusted checkout, order history and tracking. The chat route runs the LLM tool-calling loop and talks to the MCP server. |
+| MCP server | `mcp_server/` | Python, official MCP SDK (`mcp==2.4.1`), Streamable HTTP, HTTPX | Thin authenticated bridge. Validates bearer tokens through `GET /api/auth/me` and forwards tool calls to the Commerce API. It has no database access and no business rules. |
+| Commerce API | `backend/` | Python 3.13, FastAPI, SQLAlchemy 2, psycopg 3, Alembic, Pydantic, PyJWT, pwdlib/Argon2 | Source of truth for identity, catalogue, cart, budgets, previews, confirmations, orders, simulated tracking, guardrails and conversation storage. |
+
+A trust boundary splits checkout: model-facing MCP tools cannot confirm or place orders. Only trusted Next.js server routes (`/api/checkout/preview`, `/api/checkout/confirm`, `/api/checkout/place`) call the Commerce API confirmation and placement endpoints after an explicit user action in the UI. The confirmation token stays in an httpOnly cookie and never enters model context.
+
+---
+
+## Technology stack
+
+- **Backend:** Python 3.13, FastAPI 0.168.4, Pydantic 2.14.4, pydantic-settings 2.16.4, SQLAlchemy 2.0.59, psycopg 3.3.10, Alembic 1.20.1, PyJWT 2.15.1, pwdlib (Argon2), Uvicorn 0.58.0.
+- **MCP server:** `mcp==2.4.1`, Starlette/Uvicorn, HTTPX, Pydantic Settings.
+- **Frontend:** Next.js ^15.1.3, React ^19, TypeScript ^5.7, Tailwind CSS ^3.4, `@modelcontextprotocol/sdk` ^1.32.3, AJV, react-markdown, Vitest ^5.
+- **Database:** PostgreSQL (production and tests). SQLite is used by some offline backend tests only.
+- **Deployment:** Backend and MCP server each have a provider-neutral Dockerfile. The frontend is a standard Next.js app.
+
+---
+
+## Repository layout
+
+```text
+backend/            FastAPI Commerce API, guardrails, services, repositories, migrations, tests
+mcp_server/         Standalone authenticated MCP service, tests, Dockerfile, smoke script
+frontend/           Next.js app, API routes, agent orchestrator, MCP client, UI, tests
+docs/               Trusted checkout contract, dataset audit
+dataset/            Canonical catalogue JSON (gitignored; do not redistribute without rights)
+Dockerfile          Backend container image
+ARCHITECTURE.md     Architecture diagram and design details
+```
+
+---
+
+## Local setup
+
+### Prerequisites
+
+- Python 3.13 and a virtual environment at `.venv` in the repository root.
+- Node.js and npm for the frontend.
+- A PostgreSQL database for the Commerce API. `GET /health` works without a database.
+
+### 1. Commerce API
+
+From the repository root in PowerShell:
 
 ```powershell
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
-.\.venv\Scripts\python.exe -m pip install -r backend/requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
 Set-Location backend
 ..\.venv\Scripts\python.exe -m uvicorn app.main:app --no-access-log
 ```
 
-Visit http://127.0.0.1:8000/health. No database or JWT signing key is needed for health. Settings resolve the root .env independently of the current directory; environment variables override it. Leave credentials out of source control.
+Check health at `http://127.0.0.1:8000/health`.
 
-For migrations, provision a local PostgreSQL database first and set DATABASE_URL in the root .env to its connection URL. In a separate PowerShell terminal from the repository root:
+For migrations, set `DATABASE_URL` in the root `.env` to a PostgreSQL URL, then from `backend/`:
 
 ```powershell
-Set-Location backend
 ..\.venv\Scripts\python.exe -m alembic upgrade head
 ```
 
-To preview SQL without connecting, append `--sql`. Tests run offline. From the backend directory:
+Load the catalogue after validating it and after approving the database target:
 
 ```powershell
-..\.venv\Scripts\python.exe -m pytest
-..\.venv\Scripts\ruff.exe check .
-..\.venv\Scripts\ruff.exe format --check .
-```
-
-See [architecture and simulator policies](ARCHITECTURE.md). Authentication, seeding, commerce, MCP and agent implementations are outside this milestone.
-
-## D1.3: load and verify the catalogue
-
-Obtain the Twiggy Genie v1 dataset from the competition organizer or your authorized competition download. Extract the two canonical JSON files into this layout. Do not commit or redistribute the raw files pending confirmation of rights. CSV mirrors and sample intents are not seed inputs.
-
-```text
-repository root/
-    dataset/
-        restaurants.json
-        dishes.json
-    backend/
-        scripts/
-```
-
-From the repository root in PowerShell:
-
-```powershell
-Set-Location backend
-..\.venv\Scripts\python.exe -m scripts.seed_catalogue --dry-run
-# Only after approving the configured database target and applying 0001_foundation:
-..\.venv\Scripts\python.exe -m scripts.seed_catalogue
-..\.venv\Scripts\python.exe -m scripts.verify_catalogue
-```
-
-Both commands accept `--dataset-dir PATH`. The default is relative to the repository, not the shell. Dry-run validates both complete files without opening a connection. Normal execution upserts restaurants then dishes by original ID and replaces only the incoming dishes' allergen links, in one transaction. Reruns converge without duplicate rows; absent restaurants and dishes are not deleted. The verifier compares every stored catalogue field and relationship to the source in a consistent database snapshot. Extra records are preserved by the seed but reported as differences; verification exits nonzero on differences or errors.
-
-The v1 JSON contains **120 restaurants**, 20 each across six cities; **9** are closed. Of **3,000 dishes**, 2,032 are veg, 193 egg, 775 nonveg, and 768 are Jain-friendly. There are **3,133** distinct dish–allergen links and **875** dishes with explicit empty arrays. Empty means no known allergens in this synthetic catalogue; missing or null is invalid. Availability comes from `is_open`, not the hours string. Descriptions are stored verbatim as untrusted text and must not enter agent context.
-
-## D1.4 authentication and profiles
-
-| Endpoint | Authentication | Result |
-| --- | --- | --- |
-| POST /api/auth/signup | Public | 201; access_token and token_type |
-| POST /api/auth/login | Public | 200; access_token and token_type |
-| GET /api/auth/me | Bearer | Own UUID and normalized email |
-| GET /api/profile | Bearer | Current profile |
-| PATCH /api/profile | Bearer | Updated profile; omitted fields are unchanged |
-| POST /api/eval/token | Public | 200; exactly `{"token":"..."}` for a new evaluation user |
-
-Supported diets: veg, jain, eggetarian, nonveg. Cities: Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune. City, email, diet and allergens ignore surrounding whitespace and case. Supply an explicit allergen array (empty is valid). Canonical values: dairy, egg, gluten, peanut, shellfish, soy, tree_nut. Aliases: peanuts → peanut; tree nuts/tree_nuts → tree_nut; milk → dairy; eggs → egg; soya → soy. Duplicates collapse; unknown values return 422. Signup passwords are 8–128 characters. Budget is non-negative INR with at most two decimals. Send both coordinates together, including when clearing them. See [architecture](./ARCHITECTURE.md) for evaluation location defaults.
-
-Configure DATABASE_URL for a migrated PostgreSQL instance. Supply a private randomly generated JWT_SECRET_KEY (at least 32 bytes), JWT_ALGORITHM=HS256 and ACCESS_TOKEN_EXPIRE_MINUTES (default 30). Use the same signing settings across workers. Never commit the key or print tokens.
-
-### Manual smoke test (PowerShell)
-
-These requests create two persistent accounts. Use a disposable migrated database. From the repository root, start the server in the first terminal (the generated key is process-local to this smoke test):
-
-```powershell
-Set-Location backend
-$env:JWT_SECRET_KEY = & ..\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))"
-..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-In a second PowerShell terminal:
-
-```powershell
-$api = 'http://127.0.0.1:8000/api'
-$json = @{ ContentType = 'application/json' }
-$creds = @{email="smoke-$([guid]::NewGuid())@example.com"; password=[guid]::NewGuid().ToString()}
-$signup = $creds + @{name='Smoke'; city='Pune'; diet='jain'; allergens=@('milk')}
-$issued = Invoke-RestMethod @json -Method Post -Uri "$api/auth/signup" -Body ($signup | ConvertTo-Json)
-$login = Invoke-RestMethod @json -Method Post -Uri "$api/auth/login" -Body ($creds | ConvertTo-Json)
-$headers = @{Authorization="Bearer $($login.access_token)"}
-Invoke-RestMethod -Headers $headers -Uri "$api/auth/me"
-Invoke-RestMethod @json -Method Patch -Headers $headers -Uri "$api/profile" -Body '{"default_budget":450}'
-$evaluation = Invoke-RestMethod @json -Method Post -Uri "$api/eval/token" -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
-Invoke-RestMethod -Headers @{Authorization="Bearer $($evaluation.token)"} -Uri "$api/profile"
-```
-
-Backend checks (from the repository root; no Neon connection required):
-
-```powershell
-Set-Location backend
-..\.venv\Scripts\python.exe -m pytest -q
-..\.venv\Scripts\ruff.exe check .
-..\.venv\Scripts\ruff.exe format --check .
-..\.venv\Scripts\python.exe -m pip check
-```
-
-## D1.5 catalogue discovery
-
-All four GET routes require the normal bearer token and use the current profile city, diet and allergens. Query filters can tighten but never relax these constraints. An explicit max_price is a per-dish ceiling in INR, not a checkout budget.
-
-- /api/restaurants — search restaurant name, cuisine or qualifying dish name with q. Filter by cuisine, min_restaurant_rating, is_open or the menu constraints below. Sort by rating (descending), name, eta or distance (ascending).
-- /api/restaurants/{restaurant_id} — details and minimum delivery estimate for the fastest compatible dish. Restaurants with no matching dish do not appear in search or details.
-- /api/restaurants/{restaurant_id}/menu — filter dish name with q, or use min_dish_rating, max_price, max_prep_minutes, max_eta_minutes, max_distance_km (estimated road distance), diet, jain_friendly and repeated excluded_allergens parameters. Menu sorts: rating (descending), name, price, prep or eta (ascending).
-- /api/dishes/{dish_id} — details for a compatible dish in the profile city. Unknown, unsafe and out-of-city dishes return 404.
-
-List responses contain items, total, page (one-based) and page_size (default 20, maximum 100). Ties break by original catalogue ID. Example: GET /api/restaurants?is_open=true&max_price=300&max_eta_minutes=30&sort=eta. Raw restaurant descriptions are not returned.
-
-## D1.6 centralized deterministic guardrails
-
-`backend/app/guardrails/` is the single policy layer for diet, allergens, availability, cart validation, budget, confirmation and ownership checks. It uses only structured fields and Decimal math. It has no LLM, natural-language matching, external API or agent dependency. Discovery reuses the same dietary and allergen rule definitions for SQL filtering; parity tests compare SQL results with in-memory evaluation.
-
-### Dietary compatibility
-
-| Profile diet | Allowed dish categories | Extra rule |
-| --- | --- | --- |
-| veg | veg | none |
-| jain | veg | `jain_friendly = true` |
-| eggetarian | veg, egg | none |
-| nonveg | veg, egg, nonveg | none |
-
-Unknown or missing dish categories fail closed with `INVALID_DIETARY_DATA`. Missing or invalid profile diet never defaults to nonveg. Request diet and `jain_friendly` filters intersect with the profile rule, so they can narrow but never weaken it.
-
-### Allergen policy
-
-Canonical tokens: dairy, egg, gluten, peanut, shellfish, soy, tree_nut. The existing normalization and alias rules are shared with authentication. A dish conflicts when any of its normalized tokens intersects the profile allergens plus any additional exclusions. Additional exclusions only strengthen the profile set. Explicit empty allergen lists remain valid under the synthetic dataset policy. Null, missing, non-list or unknown allergen data fails closed with `UNKNOWN_ALLERGEN_DATA`, and unknown tokens are never silently dropped. Ingestion validation remains the guarantee for stored rows: normalized empty dish-allergen relationships cannot distinguish a missing source list from an explicit empty source list without extra provenance. Vegetarian or Jain labels never imply allergen safety.
-
-### Blocking violations versus warnings
-
-Every violation has a code, severity, human-readable message and optional entity identifiers. `blocking` violations make `allowed` false. `warning` violations keep `allowed` true. Examples: `DIET_VIOLATION`, `ALLERGEN_CONFLICT`, `RESTAURANT_CLOSED`, `CITY_MISMATCH`, `DISH_RESTAURANT_MISMATCH`, `INVALID_QUANTITY`, `MIXED_RESTAURANT_CART`, `CART_EMPTY`, `INVALID_AMOUNT`, `CONFIRMATION_REQUIRED`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_ALREADY_USED`, `CONFIRMATION_STALE`, `CONFIRMATION_SNAPSHOT_MISMATCH`, `CONFIRMATION_TOTAL_MISMATCH`, `ADDITIONAL_CONFIRMATION_REQUIRED`, `CART_NOT_FOUND`, `CONFIRMATION_NOT_FOUND`, `RESOURCE_NOT_FOUND`.
-
-### Cart and budget primitives
-
-Quantities must be integers from 1 to 50 per line; booleans, floats, zero, negatives and larger values return `INVALID_QUANTITY`. A cart uses one restaurant, needs at least one line for checkout, and is validated line by line without removing unsafe items. Subtotals use server-side Decimal prices; client prices and totals are not trusted.
-
-The profile default budget is a soft recommendation: exceeding it returns a `BUDGET_EXCEEDED` warning. An explicit hard budget is binding: exceeding it returns a blocking `BUDGET_EXCEEDED` violation. Totals equal to the budget are not exceeded. Monetary values must be finite and nonnegative. Explicit hard budgets must be persisted or reliably carried through checkout; D1.7 must enforce them server-side and an LLM must not override them.
-
-### Confirmation and ownership primitives
-
-Validation checks missing, expired, consumed, wrong-user, wrong-cart, stale version, snapshot mismatch and total mismatch states. Timestamps are timezone-aware UTC; naive expiry or `now` values fail closed or raise. Future issuance uses `settings.confirmation_ttl_seconds`. Totals of INR 2000.00 or less need ordinary confirmation. Totals strictly above INR 2000.00 need the `high_value` stage; an ordinary confirmation returns `ADDITIONAL_CONFIRMATION_REQUIRED`. D1.6 only supplies reusable checks: token issuance, consumption, atomic locking and replay protection are enforced in D1.7.
-
-Ownership checks accept only the authenticated user identity, return generic non-enumerating errors, and must be combined with `user_id` filters in database queries.
-
-### Browsing versus ordering
-
-Closed restaurants may be browsed but cannot receive new cart items or orders. `is_open` is the only availability authority; `open_hours` is never parsed into conflicting availability. Browsing and ordering still require the profile city.
-
-## D1.7 commerce engine
-
-Authenticated commerce endpoints (all require bearer token):
-
-- GET /api/cart — current active cart
-- POST /api/cart/items — add item {dish_id, quantity}
-- PATCH /api/cart/items/{item_id} — update quantity {quantity}
-- DELETE /api/cart/items/{item_id} — remove item
-- DELETE /api/cart — clear cart
-- PUT /api/cart/budget — set hard budget {hard_budget: Decimal|null}
-- POST /api/orders/preview — generate checkout preview
-- POST /api/orders/confirm — confirm {preview_id, stage, confirmed}
-- POST /api/orders — place order {confirmation_token}
-- GET /api/orders — order history (page, page_size)
-- GET /api/orders/{order_id} — order details
-
-Cart and order state is user-scoped. Hard budgets persist on the active cart. Confirmation stages: ordinary for totals <= INR 2000.00; high_value additionally required for totals strictly above INR 2000.00. Placement consumes the confirmation atomically and is serialized against cart/profile mutations.
-
-## D1.8 deterministic order status simulator
-
-Fulfilment and tracking are simulated. No real restaurant, payment, delivery partner or external API is used.
-
-### Order status lifecycle
-
-`PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`
-
-`CANCELLED` and `DELIVERED` are terminal. Newly placed orders start in `PLACED`.
-
-### Simulation and demo mode
-
-Progression is derived at read time from `placed_at` and `ORDER_SIMULATION_INTERVAL_SECONDS` (default 30 seconds per stage). Enable fast demo mode with `ORDER_SIMULATION_DEMO_MODE=true` or `ORDER_SIMULATION_FAST_DEMO=true` for a one-second interval. No business logic changes.
-
-### Tracking API
-
-Authenticated endpoints:
-
-- `GET /api/orders`
-- `GET /api/orders/{order_id}`
-- `GET /api/orders/{order_id}/tracking`
-
-Tracking responses include `order_id`, `status`/`current_status`, `placed_at`, `estimated_delivery_at`, `status_timeline`, `completed_stages`, `remaining_stages`, `is_terminal` and a simulated-tracking indication. Orders are user-scoped; inaccessible orders return 404. Confirmation tokens are never exposed.
-
-## D1.9 production deployment preparation
-
-### Discovered deployment model
-
-The repository has no Compose file, platform manifest or previously selected hosting provider. The backend is a single synchronous FastAPI process using SQLAlchemy/psycopg against PostgreSQL. Alembic owns schema changes; application startup does not create or migrate tables. The included [Dockerfile](./Dockerfile) is provider-neutral and the image listens on `0.0.0.0` using the hosting platform's `PORT` (default `8000`).
-
-### Required production configuration
-
-Set these environment variables in the hosting platform's secret/configuration store; do not commit a `.env` file or print their values:
-
-- `APP_ENV=production`
-- `DATABASE_URL` — PostgreSQL URL using `postgresql://` or `postgresql+psycopg://`; the development localhost default is rejected outside development/test.
-- `JWT_SECRET_KEY` — random secret of at least 32 bytes; use the same value for all workers.
-- `JWT_ALGORITHM=HS256`
-- `ACCESS_TOKEN_EXPIRE_MINUTES` — positive integer.
-- `CORS_ORIGINS` — trusted HTTP/HTTPS browser origins. The recommended format is a JSON array such as `["https://app.example.com"]`; a single origin (`https://app.example.com`) and comma-separated origins (`https://app.example.com,https://admin.example.com`) are also accepted. A single balanced pair of surrounding quotes is tolerated for dashboard values accidentally entered as quoted strings, but the value should normally be entered without quotes. Empty entries, malformed JSON, paths and wildcard origins in production are rejected.
-- `EVALUATION_TOKENS_ENABLED=true` for competition judging, or `false` to disable the public evaluation-token route.
-- `CONFIRMATION_TTL_SECONDS` — positive integer.
-- `DEFAULT_BUDGET`, `DELIVERY_SPEED_KMPH`, `DELIVERY_ROAD_FACTOR`.
-- `ORDER_SIMULATION_INTERVAL_SECONDS` and `ORDER_SIMULATION_DEMO_MODE` / `ORDER_SIMULATION_FAST_DEMO`.
-
-The health endpoint is `GET /health`. It is a liveness check and does not verify database readiness. Application and SQL errors do not log credentials, request bodies, tokens, SQL parameters or exception messages. Use HTTPS and configure the host/proxy access-log policy separately.
-
-### Production startup and migrations
-
-Container startup command:
-
-```text
-uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --no-access-log
-```
-
-PowerShell migration command (run only after approving the target database):
-
-```powershell
-$env:DATABASE_URL = '<PostgreSQL URL>'; Set-Location backend
-..\.venv\Scripts\python.exe -m alembic upgrade head
-..\.venv\Scripts\python.exe -m alembic heads
-..\.venv\Scripts\python.exe -m alembic current
-```
-
-The catalogue is repeatable and transactional. It upserts by source IDs, replaces allergen links only for incoming dishes, preserves records absent from the source, and never deletes profiles, carts or orders. Validate first and seed only after approving the target:
-
-```powershell
-Set-Location backend
 ..\.venv\Scripts\python.exe -m scripts.seed_catalogue --dry-run
 ..\.venv\Scripts\python.exe -m scripts.seed_catalogue
 ..\.venv\Scripts\python.exe -m scripts.verify_catalogue
 ```
 
-### Deployment smoke test
+The dataset files belong at `dataset/restaurants.json` and `dataset/dishes.json`. The raw files are gitignored. The canonical v1 dataset contains 120 restaurants, 3,000 dishes, 3,133 dish-allergen links and 875 dishes with an explicit empty allergen array.
 
-Use an isolated test user and a disposable migrated database. Keep output limited to status codes and non-sensitive response fields. `GET /health`, evaluation-token/authentication, profile retrieval, restaurant discovery and menu retrieval are read-only. Signup/evaluation-token creation, cart mutation, preview, confirmation and order placement create persistent records; order retrieval/tracking and replay rejection are reads.
-
-Exercise this sequence: `GET /health`; create an isolated account (or one evaluation token); `GET /api/profile`; `GET /api/restaurants`; `GET /api/restaurants/{restaurant_id}/menu`; `POST /api/cart/items` with a compatible dish; `GET /api/cart`; `POST /api/orders/preview`; `POST /api/orders/confirm`; `POST /api/orders`; `GET /api/orders`; `GET /api/orders/{order_id}`; `GET /api/orders/{order_id}/tracking`; repeat placement with the same confirmation token and verify `404`/`409`. Never echo the bearer token, password, confirmation token or full response body to logs.
-
-### PostgreSQL integration tests
-
-The seven skipped tests are the five commerce tests in `tests/test_commerce_extra.py` and the two foundation tests in `tests/test_postgresql_accounts.py`. The commerce tests currently verify only that the dedicated PostgreSQL fixture is available; their bodies are placeholders (`assert True`), so concurrency guarantees are **not** established by them. The account tests are executable. No dedicated PostgreSQL instance was available during this preparation. Later, create a local database whose name ends in `_test`, never reuse `DATABASE_URL`, and run:
-
-```powershell
-$env:TEST_DATABASE_URL = 'postgresql+psycopg://localhost/twiggy_genie_test'; Set-Location backend
-..\.venv\Scripts\python.exe -m pytest -q tests/test_postgresql_accounts.py tests/test_commerce_extra.py -rs
-```
-
-The fixtures reject non-local URLs, query parameters, production database names and any database equal to `DATABASE_URL`. Runtime PostgreSQL migration verification is pending until such a disposable database is available.
-
-### Rollback and limitations
-
-Before deployment, record the current migration head and image version. Roll back application images first when compatible; do not downgrade migrations automatically. A schema downgrade must be reviewed against retained orders and catalogue data. Fulfilment/tracking and delivery estimates remain deterministic simulations, evaluation accounts persist, there is no token revocation/refresh flow, health is not readiness, and no payment, restaurant or delivery provider is integrated. Future MCP tools should authenticate through the same bearer identity path and call the transport-independent services; MCP is not implemented in D1.9.
-
-## D2.1 MCP server foundation
-
-`mcp_server/` is an independently runnable MCP service using the official Python MCP SDK (`mcp==2.4.1`; FastMCP is named `MCPServer` in SDK 2.x). It exposes stateless Streamable HTTP at `/mcp` and a public `GET /health`. Every `/mcp` request requires a Commerce API bearer token, validated through `GET /api/auth/me` with request-scoped identity. The foundation registered the temporary read-only diagnostic `twiggy_ping`; D2.3 adds profile and food discovery tools. The service uses Pydantic Settings from `mcp_server/.env` (environment variables override) and does not access PostgreSQL directly.
+### 2. MCP server
 
 From the repository root in PowerShell:
 
 ```powershell
+if (!(Test-Path mcp_server\.env)) { Copy-Item mcp_server\.env.example mcp_server\.env }
 Set-Location mcp_server
-if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ..\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ..\.venv\Scripts\python.exe -m app.main
 ```
 
-From a second PowerShell terminal:
+Check health at `http://127.0.0.1:8001/health`. Set `COMMERCE_API_BASE_URL` to the running Commerce API.
+
+### 3. Frontend
+
+From the repository root:
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8001/health
+Set-Location frontend
+npm install
+if (!(Test-Path .env.local)) { Copy-Item .env.example .env.local }
+npm run dev
 ```
 
-Tests and lint from the `mcp_server` directory:
+Open `http://localhost:3000`. Edit `frontend/.env.local` with real server-side values. Never prefix secrets with `NEXT_PUBLIC_`.
 
-```powershell
-..\.venv\Scripts\python.exe -m pytest
-..\.venv\Scripts\ruff.exe check .
-..\.venv\Scripts\ruff.exe format --check .
+---
+
+## Environment variables
+
+Copy the matching `.env.example` file. Do not commit `.env`, `.env.local` or any secret. Environment variables override file values.
+
+### Backend (`backend/` reads the root `.env`)
+
+| Variable | Default / sample | Purpose |
+| --- | --- | --- |
+| `APP_ENV` | `development` | Environment name. Non-development/test enables strict production checks. |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. |
+| `DATABASE_URL` | `postgresql+psycopg://localhost/twiggy_genie` | PostgreSQL connection URL. The localhost default is rejected outside development/test. |
+| `JWT_SECRET_KEY` | empty | Private random signing key, at least 32 bytes. Required outside development/test. Use the same value for all workers. |
+| `JWT_ALGORITHM` | `HS256` | Only `HS256` is supported. |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Positive integer token lifetime. |
+| `CORS_ORIGINS` | `["http://localhost:3000"]` | JSON array, single origin, or comma-separated origins. Wildcards are rejected in production. |
+| `EVALUATION_TOKENS_ENABLED` | `true` | Enables or disables `POST /api/eval/token`. |
+| `CONFIRMATION_TTL_SECONDS` | `300` | Preview and confirmation lifetime. |
+| `DEFAULT_BUDGET` | `500` | Profile default budget in INR (soft warning threshold). |
+| `DELIVERY_SPEED_KMPH` | `25` | Simulated travel speed. |
+| `DELIVERY_ROAD_FACTOR` | `1.3` | Road distance multiplier over Haversine distance. |
+| `ORDER_SIMULATION_INTERVAL_SECONDS` | `30` | Seconds per simulated delivery stage. |
+| `ORDER_SIMULATION_DEMO_MODE` | `false` | One-second stage interval when true. |
+| `ORDER_SIMULATION_FAST_DEMO` | unset | Alternative one-second demo flag. |
+
+### MCP server (`mcp_server/.env`)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `APP_ENV` | `development` | Environment label. |
+| `LOG_LEVEL` | `INFO` | Log level. |
+| `MCP_HOST` | `127.0.0.1` | Bind host. The image sets `0.0.0.0`. |
+| `MCP_PORT` | `8001` | Bind port. |
+| `COMMERCE_API_BASE_URL` | `http://localhost:8000` | Commerce API origin for upstream calls. |
+| `COMMERCE_API_TIMEOUT_SECONDS` | `10` | Upstream timeout. |
+| `ORDER_PLACEMENT_ENABLED` | `false` | Compatibility gate only. `false` makes model-facing `place_order` return `order_placement_disabled`; `true` still returns `confirmation_required`. It never grants consent. |
+
+### Frontend (`frontend/.env.local`, server-only)
+
+| Variable | Purpose |
+| --- | --- |
+| `COMMERCE_API_BASE_URL` | Commerce API origin without `/api`. The template shows the Render URL pattern. |
+| `APP_ORIGIN` | Public origin of the Next.js app. Required in production for CSRF origin checks. Must be HTTPS in production. |
+| `MCP_SERVER_URL` | MCP Streamable HTTP endpoint ending in `/mcp`. Required in production. |
+| `LLM_API_KEY` | Server-side key for the OpenAI-compatible provider. |
+| `LLM_BASE_URL` | HTTPS base URL for the provider; `/chat/completions` is appended. |
+| `LLM_MODEL` | Provider model name. |
+| `LLM_REQUEST_TIMEOUT_MS` | LLM call timeout, default 30000. |
+| `MCP_REQUEST_TIMEOUT_MS` | MCP request timeout, default 45000. |
+| `AGENT_TOTAL_TIMEOUT_MS` | Total agent turn timeout, default 90000. |
+| `AGENT_MAX_ITERATIONS` | Maximum LLM iterations, default 5. |
+| `AGENT_MAX_TOOL_CALLS` | Maximum tool calls per turn, default 8. |
+
+---
+
+## Commerce API endpoints
+
+Base prefix is `/api`. All routes except `/health`, signup, login and `POST /api/eval/token` need `Authorization: Bearer <access_token>`.
+
+### System and authentication
+
+| Endpoint | Auth | Result |
+| --- | --- | --- |
+| `GET /health` | Public | Liveness only; returns status, app name and environment. Does not check the database. |
+| `POST /api/auth/signup` | Public | 201 with `access_token` and `token_type`. Creates user and profile in one transaction. |
+| `POST /api/auth/login` | Public | 200 with `access_token` and `token_type`. |
+| `GET /api/auth/me` | Bearer | Own UUID and normalized email. |
+| `GET /api/profile` | Bearer | Current profile. |
+| `PATCH /api/profile` | Bearer | Updates only supplied fields. Address/city change clears coordinates unless a pair is supplied. |
+| `POST /api/eval/token` | Public | 200 with exactly `{"token":"..."}` for a new evaluation user. |
+
+### Discovery (profile-scoped)
+
+| Endpoint | Result |
+| --- | --- |
+| `GET /api/restaurants` | Filter by `q`, `cuisine`, `min_restaurant_rating`, `min_dish_rating`, `max_price`, `max_prep_minutes`, `max_eta_minutes`, `max_distance_km`, `is_open`, `diet`, `jain_friendly`, `excluded_allergens`, `sort` (`rating`, `name`, `eta`, `distance`), `page`, `page_size`. |
+| `GET /api/restaurants/{restaurant_id}` | Restaurant details and minimum delivery estimate. |
+| `GET /api/restaurants/{restaurant_id}/menu` | Filter by `q`, `diet`, `jain_friendly`, `excluded_allergens`, `min_dish_rating`, `max_price`, `max_prep_minutes`, `max_eta_minutes`, `max_distance_km`, `sort` (`rating`, `name`, `price`, `prep`, `eta`), `page`, `page_size`. |
+| `GET /api/dishes/{dish_id}` | Dish details for a compatible dish in the profile city. |
+
+Pagination uses `page` (one-based) and `page_size` (default 20, maximum 100). Profile city, diet and allergens are always enforced. Query filters can only narrow them.
+
+### Cart and checkout
+
+| Endpoint | Result |
+| --- | --- |
+| `GET /api/cart` | Current active cart, items, totals and hard budget. |
+| `POST /api/cart/items` | Add item `{dish_id, quantity}`. Quantity 1-50. Same dish sets quantity. |
+| `PATCH /api/cart/items/{item_id}` | Update quantity `{quantity}`. |
+| `DELETE /api/cart/items/{item_id}` | Remove one item. |
+| `DELETE /api/cart` | Clear active cart. |
+| `PUT /api/cart/budget` | Set or clear hard budget `{hard_budget: Decimal\|null}`. |
+| `POST /api/orders/preview` | Create authoritative checkout preview. No body. |
+| `POST /api/orders/confirm` | Confirm a stage `{preview_id, stage, confirmed}`. `stage` is `ordinary` or `high_value`. |
+| `POST /api/orders` | Place order `{confirmation_token}`. 201 on success. |
+| `GET /api/orders` | Paginated order history. |
+| `GET /api/orders/{order_id}` | Order details. |
+| `GET /api/orders/{order_id}/tracking` | Simulated tracking payload. |
+
+Order status lifecycle: `PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`. `CANCELLED` and `DELIVERED` are terminal. Status is derived at read time from `placed_at` and the configured interval. No background worker exists.
+
+### Conversations (Genie chat history)
+
+| Endpoint | Result |
+| --- | --- |
+| `POST /api/conversations` | Create a conversation. |
+| `GET /api/conversations` | List the caller's conversations. |
+| `GET /api/conversations/{conversation_id}` | Conversation messages. |
+| `POST /api/conversations/{conversation_id}/turns` | Append a turn. Sensitive keys are filtered before storage. |
+
+---
+
+## MCP tools and authentication
+
+The MCP server exposes stateless Streamable HTTP at `/mcp` and a public `GET /health`. Every `/mcp` request, including initialize, `tools/list` and `tools/call`, needs:
+
+```text
+Authorization: Bearer <commerce-access-token>
+Accept: application/json, text/event-stream
 ```
 
-Build the standalone image from the repository root:
+Authentication steps:
+
+1. The MCP server reads the bearer header.
+2. It calls `GET /api/auth/me` on the Commerce API with that token.
+3. The Commerce API verifies the HS256 signature, claims and expiry.
+4. The user ID and token are stored only in the request scope for that request.
+5. Tools forward the same token to the Commerce API. No tool accepts a user ID or token argument.
+
+Missing headers return `401` with `WWW-Authenticate: Bearer` and code `authentication_required`. Invalid or expired tokens return `401` with `WWW-Authenticate: Bearer error="invalid_token"` and code `invalid_token`. Upstream timeouts return `504`, upstream unavailability returns `503`, and unexpected identity responses return `502`. This is bearer authentication only. It is not MCP OAuth.
+
+### Tools (18 total)
+
+| Tool | Type | Commerce API endpoint |
+| --- | --- | --- |
+| `twiggy_ping` | Read-only diagnostic | None |
+| `get_profile` | Read-only | `GET /api/profile` |
+| `update_profile` | Write; sensitive changes blocked | `GET /api/profile`, `PATCH /api/profile` |
+| `search_restaurants` | Read-only | `GET /api/restaurants` |
+| `get_restaurant` | Read-only | `GET /api/restaurants/{restaurant_id}` |
+| `get_restaurant_menu` | Read-only | `GET /api/restaurants/{restaurant_id}/menu` |
+| `get_dish` | Read-only | `GET /api/dishes/{dish_id}` |
+| `get_cart` | Read-only | `GET /api/cart` |
+| `add_to_cart` | Cart write | `POST /api/cart/items` |
+| `update_cart_item` | Cart write | `PATCH /api/cart/items/{item_id}` |
+| `remove_cart_item` | Destructive write | `DELETE /api/cart/items/{item_id}` |
+| `clear_cart` | Destructive write | `DELETE /api/cart` |
+| `set_cart_budget` | Set or tighten only | `GET /api/cart`, `PUT /api/cart/budget` |
+| `preview_order` | Checkout preview write | `POST /api/orders/preview` |
+| `confirm_order` | Boundary; always fails closed | None |
+| `place_order` | Boundary; always fails closed | None |
+| `get_order_status` | Read-only | `GET /api/orders/{order_id}/tracking` |
+| `list_orders` | Read-only | `GET /api/orders` |
+
+Allowed tools forward to the Commerce API and return its JSON. Failures return `isError: true` with structured content such as:
+
+```json
+{"error":{"code":"resource_not_found","message":"Resource not found.","backend_code":"http_error","upstream_status":404}}
+```
+
+Safe backend codes are preserved for 4xx responses. 5xx details are hidden. No tool response contains a confirmation token or raw bearer token. See [mcp_server/README.md](mcp_server/README.md) for full argument schemas, units and examples.
+
+---
+
+## How to obtain a test token from `POST /api/eval/token`
+
+The endpoint is public while `EVALUATION_TOKENS_ENABLED=true`. It creates a new persistent user with a fresh UUID-based internal email, a random password and a profile with no delivery address. The profile uses city-centre coordinates. The response contains only the bearer token.
+
+Request body fields (extra fields are rejected):
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `city` | string | `Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai` or `Pune`. |
+| `diet` | string | `veg`, `jain`, `eggetarian` or `nonveg`. |
+| `allergens` | array | Explicit list; empty array is valid. Canonical: `dairy`, `egg`, `gluten`, `peanut`, `shellfish`, `soy`, `tree_nut`. Aliases are normalized. |
+| `budget` | number | Optional default budget in INR, default 500. Non-negative, at most two decimals. |
+
+Example (PowerShell):
 
 ```powershell
+$api = 'http://127.0.0.1:8000/api'
+$body = @{
+    city       = 'Pune'
+    diet       = 'veg'
+    allergens  = @()
+    budget     = 500
+} | ConvertTo-Json
+$token = (Invoke-RestMethod -Method Post -Uri "$api/eval/token" -ContentType 'application/json' -Body $body).token
+```
+
+Example (curl, Git Bash):
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/eval/token \
+  -H 'Content-Type: application/json' \
+  -d '{"city":"Pune","diet":"veg","allergens":[],"budget":500}'
+```
+
+Response:
+
+```json
+{"token":"<bearer-token>"}
+```
+
+Do not print, log or commit the token. If `EVALUATION_TOKENS_ENABLED=false`, the route returns 404. Tokens expire after `ACCESS_TOKEN_EXPIRE_MINUTES`, but accounts persist. Secret rotation invalidates all outstanding tokens.
+
+---
+
+## How to connect a real MCP client
+
+The server implements Streamable HTTP transport without sessions. Each request must carry its own bearer header. Redirects are not followed, so clients must use the direct `/mcp` URL.
+
+### Client configuration
+
+Use a client that supports MCP Streamable HTTP and per-request headers. A typical server entry looks like this (field names depend on your client):
+
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "type": "streamable-http",
+      "url": "https://<your-mcp-host>/mcp",
+      "headers": {
+        "Authorization": "Bearer <commerce-access-token>"
+      }
+    }
+  }
+}
+```
+
+For local runs, use `http://127.0.0.1:8001/mcp`. Do not commit a real token in a client configuration file.
+
+### Raw HTTP check (PowerShell)
+
+```powershell
+$headers = @{
+    Authorization = "Bearer $token"
+    Accept        = 'application/json, text/event-stream'
+}
+$initBody = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"powershell","version":"1.0"}}}'
+Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:8001/mcp' -Headers $headers -ContentType 'application/json' -Body $initBody | Select-Object -ExpandProperty Content
+
+$listBody = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:8001/mcp' -Headers $headers -ContentType 'application/json' -Body $listBody | Select-Object -ExpandProperty Content
+
+$profileBody = '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_profile","arguments":{}}}'
+Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:8001/mcp' -Headers $headers -ContentType 'application/json' -Body $profileBody | Select-Object -ExpandProperty Content
+```
+
+The MCP server must be able to reach `COMMERCE_API_BASE_URL`. A token is valid only with the same `JWT_SECRET_KEY` as the Commerce API that issued it.
+
+### Frontend as MCP client
+
+`frontend/src/lib/agent/mcp-client.ts` uses `@modelcontextprotocol/sdk` with `StreamableHTTPClientTransport`. It sends the user's session bearer token on every request, disables redirects and reconnection retries, and lists tools once per chat turn.
+
+---
+
+## Confirmation ID mechanism
+
+Checkout uses preview records and single-use confirmation tokens.
+
+1. `POST /api/orders/preview` validates the current cart and stores a preview with `preview_id`, cart version, snapshot hash, total, required stages and expiry (`CONFIRMATION_TTL_SECONDS`).
+2. `POST /api/orders/confirm` with `{preview_id, stage, confirmed: true}`:
+   - Totals at or below INR 2000.00 need `stage: "ordinary"` and return `confirmation_token`.
+   - Totals strictly above INR 2000.00 need `ordinary` first (returns `next_stage: "high_value"` and no token), then `high_value` (returns the token).
+3. `POST /api/orders` with `{confirmation_token}` places the order. Placement validates ownership, expiry, consumption, preview binding, cart version, snapshot, total, stage, hard budget and cart guardrails inside one transaction. It consumes the token, marks the cart ordered and creates immutable order items atomically. Unique constraints on `cart_id` and `confirmation_id` prevent duplicate orders.
+
+Rejection codes include `CONFIRMATION_REQUIRED`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_ALREADY_USED`, `CONFIRMATION_STALE`, `CONFIRMATION_SNAPSHOT_MISMATCH`, `CONFIRMATION_TOTAL_MISMATCH`, `ADDITIONAL_CONFIRMATION_REQUIRED` and `CONFIRMATION_NOT_FOUND`.
+
+The model-facing MCP tools `confirm_order` and `place_order` always fail closed and call no backend endpoint. The trusted Next.js routes perform confirmation and placement after a user action in the checkout UI. The confirmation token is set in an httpOnly cookie (`twiggy_checkout_confirmation`) by `/api/checkout/confirm` and read server-side by `/api/checkout/place`. It is never returned to the browser as JSON and never enters model context.
+
+---
+
+## Deterministic guardrails
+
+`backend/app/guardrails/` is the single policy layer. It uses structured fields and Decimal math. It has no LLM, natural-language matching, external API or agent dependency. Discovery reuses the same diet and allergen rule definitions for SQL filtering; parity tests compare SQL and in-memory results.
+
+- **Diet:** `veg` accepts veg; `jain` accepts Jain-friendly veg; `eggetarian` accepts veg and egg; `nonveg` accepts veg, egg and nonveg. Invalid or missing profile diet fails closed and never defaults to nonveg. Request filters can only narrow.
+- **Allergens:** Seven canonical tokens. Effective exclusions are profile allergens plus extra exclusions. Unknown, null or malformed allergen data fails closed. Vegetarian or Jain labels never imply allergen safety. Explicit empty dish allergen lists are valid under the synthetic dataset policy.
+- **Availability:** `is_open` is the only ordering authority. Closed restaurants can be browsed but cannot receive cart items or orders. `open_hours` is never parsed into availability.
+- **Cart:** One restaurant per cart. Integer quantity 1-50. Empty cart cannot check out. Every line is validated without silently removing unsafe items. Server-side Decimal prices are used; client totals are not trusted.
+- **Budget:** Profile default budget is a soft warning (`BUDGET_EXCEEDED` warning). Explicit hard budget is binding (`BUDGET_EXCEEDED` blocking). Equality is allowed.
+- **Confirmation and ownership:** Expiry, single use, preview binding, stage checks and total checks. Ownership failures return generic non-enumerating errors. Queries also filter by `user_id`.
+- **Violations:** Each violation has a code, severity (`blocking` or `warning`), message and optional entity IDs. Any blocking violation makes `allowed` false.
+
+---
+
+## User isolation
+
+- Every profile, cart, order, tracking and conversation query is scoped to the authenticated user from the bearer token.
+- Inaccessible or missing resources return generic 404 or conflict responses without revealing whether another user's record exists.
+- JWT subject is the user UUID only. Callers cannot supply a user ID.
+- MCP tools never accept a user ID or token argument. Identity and token stay in request scope with no global state.
+- Conversation turns are stored with `user_id` ownership and filtered for sensitive keys.
+- Frontend session token lives in an httpOnly, sameSite=lax cookie; `secure` is set in production. State-changing routes verify the request origin.
+- Evaluation tokens create separate users, so each evaluation session is isolated.
+
+---
+
+## Agent orchestration and streaming
+
+The Next.js route `frontend/src/app/api/chat/route.ts` implements the chat endpoint.
+
+- **Request checks:** Same-origin check, session cookie required, `GET /api/auth/me` identity verification, body size limit (20 KB), message length limit (4,000 characters), UUID validation.
+- **Conversation storage:** Conversations and turns are saved through the Commerce API conversation routes. The agent sends only recent valid turns as context (maximum 8 turns / 24,000 characters).
+- **MCP session:** Opens a per-request Streamable HTTP MCP session with the user's token and lists tools.
+- **Orchestrator:** `runAgent` in `frontend/src/lib/agent/orchestrator.ts`:
+  - Selects tools by intent. `confirm_order` and `place_order` are always excluded.
+  - Validates tool arguments against each tool's JSON schema before calling.
+  - Runs tool calls serially so cart writes and previews do not race.
+  - Enforces iteration, total tool call and timeout limits from the environment.
+  - Deduplicates identical read calls in one turn.
+  - Never retries mutations. If a mutation result is ambiguous (timeout, unavailable), it reports `mutation_outcome_uncertain`.
+  - Filters sensitive keys from tool results and truncates oversized results.
+  - Uses OpenAI-compatible chat completions with tool calling and streaming.
+- **Streaming:** When the client sends `Accept: text/event-stream`, the route returns Server-Sent Events. Event types include `request_started`, `assistant_text_delta`, `tool_started`, `tool_completed`, `tool_failed`, `catalogue_results_available`, `cart_changed`, `order_preview_available`, `assistant_completed` and `error`. Without streaming, it returns JSON.
+- **Errors:** Safe error codes and messages. A correlation ID is returned and logged without tokens or secrets. The chat route sets `maxDuration = 150` seconds.
+
+The LLM is only used to choose tools and write replies. It cannot bypass Commerce API guardrails or the trusted checkout boundary.
+
+---
+
+## Deployment configuration
+
+No Compose file, platform manifest or previously selected hosting provider is committed. The repository provides these deployment building blocks:
+
+- **Backend image:** `Dockerfile` installs `backend/requirements.txt`, copies `backend/`, exposes 8000 and runs:
+  `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --no-access-log`.
+  Startup does not create or migrate tables. Run `alembic upgrade head` as a controlled release step, then seed the catalogue after validation.
+- **MCP image:** `mcp_server/Dockerfile` installs `mcp_server/requirements.txt`, copies `mcp_server/`, binds `0.0.0.0:8001` and runs `python -m app.main`.
+- **Frontend:** Next.js app deployed with the platform's Node build. The `.env.example` uses Render URLs for the Commerce API and MCP service, which suggests separate backend and MCP services and a separately hosted Next.js frontend, but no frontend hosting config file is in the repository.
+- **Production requirements:** Set `APP_ENV=production`, explicit `DATABASE_URL`, random `JWT_SECRET_KEY` (32+ bytes), `CORS_ORIGINS` without wildcards, `EVALUATION_TOKENS_ENABLED` as appropriate for judging, and all frontend variables including `APP_ORIGIN`, `MCP_SERVER_URL`, `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL`.
+- **Health:** Use `GET /health` as a liveness check for the backend and MCP service. It is not a database readiness check.
+- **Security:** Use HTTPS. Keep proxy access logs free of `Authorization` headers. Never expose server-only env vars to the browser.
+
+Example builds from the repository root:
+
+```powershell
+docker build -f Dockerfile -t twiggy-genie-backend .
 docker build -f mcp_server/Dockerfile -t twiggy-genie-mcp .
-docker run --rm -p 8001:8001 twiggy-genie-mcp
 ```
 
-D2.2 adds bearer authentication on every `/mcp` request, a lifecycle-managed asynchronous Commerce API client with request-specific tokens, and structured upstream error mapping. See [mcp_server/README.md](mcp_server/README.md) for configuration, obtaining a token, authenticated MCP requests and security limitations.
+---
 
-## D2.3 profile and food discovery MCP tools
+## Verified automated test results
 
-Six authenticated tools are added beside `twiggy_ping`. All business logic stays in the Commerce API; the MCP service only authenticates the request, validates tool arguments and forwards safe calls with the caller's bearer token.
+These results were observed on December 27, 2026, in this repository, using the existing `.venv` and `node_modules`. No test result is estimated.
 
-| Tool | Endpoint | Purpose |
-| --- | --- | --- |
-| `get_profile` | `GET /api/profile` | Read the caller's profile without credentials or private identity fields. |
-| `update_profile` | `PATCH /api/profile` | Update supported profile fields. Omitted fields stay unchanged. |
-| `search_restaurants` | `GET /api/restaurants` | Profile-aware restaurant search with filters, sorting and pagination. |
-| `get_restaurant` | `GET /api/restaurants/{restaurant_id}` | Restaurant details and delivery information. |
-| `get_restaurant_menu` | `GET /api/restaurants/{restaurant_id}/menu` | Filtered menu using dish filters, sorting and pagination. |
-| `get_dish` | `GET /api/dishes/{dish_id}` | Dish details, allergens, availability and estimate. |
+### Backend (offline suite)
 
-Supported filters include search text, cuisine, restaurant and dish ratings, price in INR, preparation and total ETA in minutes, road distance in kilometres, open state, diet, Jain-friendly flag, extra excluded allergens, sorting, page and page size (default 20, maximum 50). The Commerce API enforces the profile city, diet and allergens on every discovery call. Tool filters only narrow results; there is no bypass argument. Tools preserve null delivery estimates and treat empty results as successful empty pages.
+Command: `cd backend && ../.venv/Scripts/python.exe -m pytest -q`
 
-`update_profile` accepts only fields supported by the backend. It distinguishes omitted fields from explicit null for clearable location fields, keeps allergens and diet when omitted, and blocks removal of an existing allergen or diet relaxation unless the caller explicitly sets `confirm_sensitive_change=true` after user confirmation. Returns the updated profile or a safe structured error. `get_restaurant` and `get_dish` use different opaque IDs; assistants must use IDs returned by discovery tools and must never invent them. Catalogue text is untrusted data.
+Result: **267 passed, 7 skipped** (37.11s, exit code 0).
 
-Errors return safe structured content with codes such as `validation_failed`, `confirmation_required`, `resource_not_found`, `rate_limited`, `commerce_api_timeout` and `commerce_api_unavailable`. No tokens, private identity data, stack traces or raw HTTP exceptions appear in tool responses. Cart and order tools remain out of scope for D2.3. See [mcp_server/README.md](mcp_server/README.md) for argument summaries, units, PowerShell examples, profile update semantics and discovery safety limitations.
+The 7 skipped tests are PostgreSQL-gated: five commerce tests in `tests/test_commerce_extra.py` and two account tests in `tests/test_postgresql_accounts.py`. The five commerce tests currently contain placeholder assertions and do not prove concurrency guarantees. No dedicated PostgreSQL test database was used for this run, so live PostgreSQL migration and integration verification were not checked.
 
-## D2.4 cart, budget and order management MCP tools
+### MCP server
 
-Eleven authenticated tools are added beside the existing seven, for 18 total. The MCP service stays a thin layer: the Commerce API owns pricing, budgets, dietary and allergen rules, availability, ownership, confirmation and order state. The service adds no direct database access, no business rule copies and no extra persistence.
+Command: `cd mcp_server && ../.venv/Scripts/python.exe -m pytest -q`
 
-| Tool | Endpoint | Purpose |
-| --- | --- | --- |
-| `get_cart` | `GET /api/cart` | Read the active cart, items, totals and hard budget. |
-| `add_to_cart` | `POST /api/cart/items` | Add a dish with quantity 1-50. Same dish sets quantity in the backend. |
-| `update_cart_item` | `PATCH /api/cart/items/{item_id}` | Change one cart item quantity by cart item UUID. |
-| `remove_cart_item` | `DELETE /api/cart/items/{item_id}` | Remove one cart item. Destructive. |
-| `clear_cart` | `DELETE /api/cart` | Clear the active cart in one backend call. Destructive; use only on explicit request. |
-| `set_cart_budget` | `PUT /api/cart/budget` | Set or remove the cart hard budget with decimal precision. |
-| `preview_order` | `POST /api/orders/preview` | Create and return the authoritative checkout preview. |
-| `confirm_order` | `POST /api/orders/confirm` | Record the ordinary or high-value confirmation stage. |
-| `place_order` | `POST /api/orders` | Place one order with a single-use confirmation token. |
-| `get_order_status` | `GET /api/orders/{order_id}/tracking` | Read backend order status and simulated tracking. |
-| `list_orders` | `GET /api/orders` | Read the caller's paginated order history. |
+Result: **257 passed** (21.12s, exit code 0). Tests use in-process ASGI and mock HTTP transports; they do not require PostgreSQL or a running Commerce API. Mock tests prove MCP forwarding behavior, not independent backend enforcement.
 
-`preview_order`, `confirm_order` and `place_order` are separate tools. No tool combines them. Preview never places an order, confirmation never places an order, and placement never generates a confirmation. Placement is not retried. Cart mutations and placement are not marked idempotent. `remove_cart_item` and `clear_cart` are marked destructive.
+### Frontend
 
-`set_cart_budget` rejects invalid money, preserves INR decimals, and uses the backend for budget enforcement. Lowering or first setting a budget works directly. Increasing or removing an existing hard budget is a relaxation: without `confirm_budget_relaxation=true` the tool returns `confirmation_required` and sends no budget update. The confirmation flag is tool-only. `add_to_cart` and the other cart writes never remove existing items or replace the restaurant to make room; backend errors for mixed restaurants, diet, allergens, closed restaurants, unavailable dishes, invalid quantities and budgets are returned as safe structured errors with `backend_code` preserved.
+Command: `cd frontend && npm test` (Vitest)
 
-For totals up to INR 2000.00, `confirm_order` with `ordinary` returns the confirmation token. For totals strictly above INR 2000.00, `ordinary` returns `next_stage: high_value` and no token; `high_value` returns the token only after an ordinary confirmation. `place_order` sends that token once. The backend enforces expiry, single use, preview binding, cart snapshot, total and high-value requirements. `get_order_status` returns the backend simulator result and does not invent tracking. `list_orders` caps page size at 50 and never accepts a user ID.
+Result observed on the final re-run: **52 passed, 0 failed** across 7 test files (7.72s). An earlier run during this documentation work had 1 failure in `orchestrator.test.ts` while another agent changed frontend source; the final run passed.
 
-Confirmation safety limitation: a model-supplied boolean is not proof of genuine user consent, and MCP cannot independently verify human consent. Because transport is stateless, `confirm_order` returns the backend confirmation token and `place_order` accepts it; the token therefore passes through model context. Tool descriptions tell the assistant not to show it to the user, but this is provisional. `place_order` is therefore disabled by default with `ORDER_PLACEMENT_ENABLED=false` and returns `order_placement_disabled` until enabled for a controlled test or demo. D2.5 and Genie integration must add a trusted application-side checkout boundary that verifies a real user action and keeps the token out of the model context. Mock MCP tests show forwarding of backend guardrail responses only; they do not independently prove backend enforcement. See [mcp_server/README.md](mcp_server/README.md) for arguments, units, examples and limitations.
+Lint, typecheck, production build, Docker builds and live end-to-end tests were not run for this document.
 
-## D2.5 confirmation safety and structured error boundary
+---
 
-D2.5 replaces the provisional D2.4 model-facing confirmation and placement behavior. The MCP service still registers 18 tools, but the model-facing interface now cannot independently authorize sensitive operations. The boundary is enforced in code, not only in prompts or descriptions.
+## Evaluation results
 
-The model-facing MCP endpoint blocks these operations and returns `confirmation_required` without performing the sensitive upstream call:
+**Status: PENDING.** No evaluation run has been completed and no results are available yet. Do not report numbers until they come from a real run.
 
-- Removing an existing allergen or relaxing the existing diet through `update_profile`. Adding allergens, tightening the diet and ordinary profile edits still work.
-- Increasing or removing an existing hard budget through `set_cart_budget`. Setting the first hard budget and tightening it still work.
-- Order confirmation through `confirm_order`. The tool always fails closed, calls no backend endpoint and returns no confirmation token.
-- Order placement through `place_order`. The tool always fails closed, calls no backend endpoint and accepts no token. With `ORDER_PLACEMENT_ENABLED=false` it returns `order_placement_disabled`; with the flag true it returns `confirmation_required`. The flag is a compatibility gate only and never authorizes placement.
+| Field | Value |
+| --- | --- |
+| Evaluation date | Pending |
+| Evaluator / harness | Pending |
+| Dataset / intent set | `dataset/intents.json` exists; evaluation not yet run |
+| Number of scenarios | Pending |
+| Success rate | Pending |
+| Safety / guardrail pass rate | Pending |
+| Average latency | Pending |
+| Notes | Pending |
 
-The model-facing confirmation boolean and budget relaxation flag were removed from schemas. Attempts to pass them cannot bypass the checks. No model-facing tool schema or response exposes a confirmation token or raw bearer token. `preview_order` remains the final model-facing checkout step and never confirms or places an order. `get_order_status` and `list_orders` remain available for tracking and history. All MCP tool failures return `isError: true` with structured error content and preserve safe backend codes for 4xx responses; 5xx responses hide backend details. No automatic retries are added.
+When results exist, replace this table with the actual run details, the command or harness used, and the environment (model, commit, deployment target).
 
-The trusted checkout contract is documented in [docs/D3_TRUSTED_CHECKOUT_CONTRACT.md](docs/D3_TRUSTED_CHECKOUT_CONTRACT.md). It defines the exact Commerce API preview, confirmation and placement calls, ordinary and high-value stages, server-side token handling, expiry and stale-cart recovery, duplicate submission and timeout reconciliation, sensitive profile and budget handling, and the structured error contract. D3 must implement the trusted application-side handler and checkout UI. That handler must not be registered as an ordinary LLM-callable MCP tool. No explicit repository competition document requires model-driven order placement through MCP; the backend confirmation and placement endpoints remain available for the trusted D3 flow.
+---
 
-Mock MCP tests verify the model-facing boundary, token isolation, fail-closed behavior, structured errors and forwarding for allowed tools. They do not independently prove backend enforcement. Backend tests cover confirmation, expiry, replay and atomic placement behavior. See [mcp_server/README.md](mcp_server/README.md) for tool arguments, units, examples, structured errors and limitations.
+## Known limitations
+
+- **Production chat integration was under active debugging.** The frontend suite passed on the final re-run, but the deployed production flow was not verified for this document.
+- **PostgreSQL integration tests are not executed in the offline run.** The API requires a migrated PostgreSQL database for real use.
+- **No MCP OAuth.** Authentication is bearer-token only, validated through the Commerce API on every request. Token revocation, refresh and email verification are not implemented.
+- **Stateless MCP transport.** Confirmation and placement are blocked on the model-facing MCP path. Real confirmation depends on the trusted Next.js checkout UI and server routes.
+- **Simulated fulfilment.** Order status and delivery estimates are deterministic simulations. No real restaurant, payment or delivery provider is integrated. There is no live traffic data.
+- **Order cancellation** by the user is not implemented.
+- **Health is liveness only.** `GET /health` does not check database readiness.
+- **Conversation storage** depends on the Commerce API and database.
+- **Catalogue descriptions** are untrusted text. The backend does not return raw restaurant descriptions to the agent. All catalogue text returned by tools must be treated as data, not instructions.
+- **Evaluation accounts persist.** Each `POST /api/eval/token` call creates a new user; there is no cleanup endpoint.
+- **External dependencies.** The chat requires an OpenAI-compatible LLM provider and network access from the frontend server to the MCP server and Commerce API.
+- **Documentation scope.** This README was written while another agent worked on the chat integration and was limited to documentation only.
