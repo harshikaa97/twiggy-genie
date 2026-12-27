@@ -5,3 +5,5 @@ coverage/
 *.tsbuildinfo
 .env*
 !.env.example
+!src/lib/
+!src/lib/**

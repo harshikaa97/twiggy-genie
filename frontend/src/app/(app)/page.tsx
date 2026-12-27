@@ -1,2 +1,2 @@
-import { EmptyChat } from "@/components/genie-shell";
-export default function HomePage() { return <EmptyChat/>; }
+import { ChatWorkspace } from "@/components/chat-workspace";
+export default function HomePage() { return <ChatWorkspace/>; }
