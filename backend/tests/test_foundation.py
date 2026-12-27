@@ -119,7 +119,7 @@ def test_production_cors_validation_rejects_empty_and_wildcard():
 
 def test_types_and_relationships():
     tables = Base.metadata.tables
-    assert len(tables) == 11
+    assert len(tables) == 13
     assert {x.value for x in Diet} == {"veg", "jain", "nonveg", "eggetarian"}
     assert {x.value for x in VegType} == {"veg", "egg", "nonveg"}
     assert User(email=" EXAMPLE@Example.COM ").email == "example@example.com"

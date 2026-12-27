@@ -46,10 +46,10 @@ describe("chat route authentication boundary", () => {
   it("uses only the Commerce-verified user identity and keeps the bearer out of responses", async () => {
     const bearer = "private-user-bearer";
     mocks.sessionToken.mockResolvedValue(bearer);
-    mocks.upstream.mockResolvedValue(new Response(JSON.stringify({ id: "verified-user" }), { status: 200 }));
+    mocks.upstream.mockResolvedValueOnce(new Response(JSON.stringify({ id: "verified-user" }), { status: 200 })).mockResolvedValueOnce(new Response(JSON.stringify({ id: "00000000-0000-4000-8000-000000000001" }), { status: 201 })).mockResolvedValueOnce(new Response(JSON.stringify({ saved: true }), { status: 200 }));
     mocks.getAgentConfig.mockReturnValue({ mcpUrl: new URL("https://mcp.example/mcp"), mcpTimeoutMs: 1_000, llmTimeoutMs: 1_000, maxIterations: 2, maxToolCalls: 3, totalTimeoutMs: 4_000 });
     mocks.openMcpSession.mockResolvedValue({ tools: [], callTool: vi.fn(), close: vi.fn() });
-    mocks.runAgent.mockResolvedValue({ text: "A real provider response.", messages: [], activities: [] });
+    mocks.runAgent.mockResolvedValue({ text: "A real provider response.", messages: [], turn: [{ role: "user", content: "Hello Genie" }, { role: "assistant", content: "A real provider response." }], activities: [] });
     const response = await POST(request({ message: "Hello Genie" }));
     const payload = await response.json() as Record<string, unknown>;
     expect(response.status).toBe(200);
@@ -63,7 +63,7 @@ describe("chat route authentication boundary", () => {
   it("returns a correlated safe error and logs sanitized Groq diagnostics", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
     mocks.sessionToken.mockResolvedValue("private-user-bearer");
-    mocks.upstream.mockResolvedValue(new Response(JSON.stringify({ id: "verified-user" }), { status: 200 }));
+    mocks.upstream.mockResolvedValueOnce(new Response(JSON.stringify({ id: "verified-user" }), { status: 200 })).mockResolvedValueOnce(new Response(JSON.stringify({ id: "00000000-0000-4000-8000-000000000002" }), { status: 201 }));
     mocks.getAgentConfig.mockReturnValue({ mcpUrl: new URL("https://mcp.example/mcp"), mcpTimeoutMs: 1_000, llmTimeoutMs: 1_000, maxIterations: 2, maxToolCalls: 3, totalTimeoutMs: 4_000 });
     mocks.openMcpSession.mockResolvedValue({ tools: [], callTool: vi.fn(), close: vi.fn() });
     mocks.runAgent.mockRejectedValue(new AgentError("llm_rate_limited", "Wait and retry.", 429, { stage: "llm_request", iteration: 2, upstreamStatus: 429, providerCode: "rate_limit_exceeded", retryAfter: "5", requestChars: 1200, toolSchemaChars: 800, toolCount: 18 }));

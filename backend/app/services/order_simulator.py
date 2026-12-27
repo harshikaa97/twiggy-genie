@@ -14,7 +14,7 @@ from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.models import Order, OrderStatus
+from app.models import Order, OrderStatus, Restaurant
 from app.repositories.orders import get_order, order_items
 
 LIFECYCLE_STATUSES: list[str] = [
@@ -348,8 +348,7 @@ def track_order(
     )
 
     items = order_items(session, order.id)
-    # Preserve immutable snapshots by reading them only.
-    _ = items
+    restaurant = session.get(Restaurant, order.restaurant_id)
 
     timeline = status_timeline(
         placed_at,
@@ -385,6 +384,17 @@ def track_order(
     result["total"] = order.total_amount
     result["currency"] = "INR"
     result["delivery_address"] = getattr(order, "delivery_address", None)
+    result["restaurant_name"] = restaurant.name if restaurant else None
+    result["items"] = [
+        {
+            "dish_id": item.dish_id,
+            "dish_name_snapshot": item.dish_name_snapshot,
+            "unit_price_snapshot": item.unit_price_snapshot,
+            "quantity": item.quantity,
+            "line_total": item.unit_price_snapshot * item.quantity,
+        }
+        for item in items
+    ]
     return result
 
 

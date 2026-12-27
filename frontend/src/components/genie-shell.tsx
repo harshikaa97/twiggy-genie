@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { History, LogOut, Menu, PanelRightClose, PanelRightOpen, Plus, ShoppingBag, Sparkles, UserRound, X } from "lucide-react";
 import type { User } from "@/lib/api";
 import { LiveCart } from "@/components/live-cart";
+import { CheckoutPanel } from "@/components/checkout-panel";
 
 export function GenieShell({ user, children }: { user: User; children: React.ReactNode }) {
   const [mobileNav, setMobileNav] = useState(false); const [cartOpen, setCartOpen] = useState(false); const router = useRouter(); const path = usePathname();
@@ -32,7 +33,7 @@ export function GenieShell({ user, children }: { user: User; children: React.Rea
     </aside>
     <div className="flex min-w-0 flex-1 flex-col">
       <header className="flex h-[68px] shrink-0 items-center justify-between border-b border-stone-200 bg-white/90 px-4 sm:px-6"><div className="flex items-center gap-3"><button aria-label="Open navigation" onClick={() => setMobileNav(true)} className="rounded-lg p-2 text-stone-600 hover:bg-stone-100 lg:hidden"><Menu size={20}/></button><div><p className="text-sm font-semibold">{path === "/profile" ? "Your profile" : path === "/orders" ? "Order history" : "A fresh start"}</p><p className="hidden text-xs text-stone-500 sm:block">A little more delicious, a little more you.</p></div></div><div className="flex items-center gap-2"><span className="hidden items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 sm:flex"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500"/>Preferences protected</span><button onClick={() => setCartOpen(!cartOpen)} className="flex items-center gap-2 rounded-xl border border-stone-200 px-3 py-2 text-sm font-medium hover:bg-stone-50" aria-label="Toggle cart panel"><ShoppingBag size={17}/><span className="hidden sm:inline">Your cart</span>{cartOpen ? <PanelRightClose size={16}/> : <PanelRightOpen size={16}/>}</button></div></header>
-      <main className="flex min-h-0 flex-1">{children}
+      <main className="flex min-h-0 flex-1">{children}<CheckoutPanel/>
         {cartOpen && <aside className="fixed inset-y-0 right-0 z-20 flex w-full max-w-[360px] flex-col border-l border-stone-200 bg-white shadow-xl sm:static sm:z-0 sm:shadow-none"><div className="flex justify-end border-b border-stone-100 px-3"><button aria-label="Close cart" onClick={() => setCartOpen(false)} className="rounded-lg p-2 hover:bg-stone-100"><X size={17}/></button></div><LiveCart/></aside>}
       </main>
     </div>

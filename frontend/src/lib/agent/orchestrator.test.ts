@@ -4,7 +4,7 @@ import { convertToolSchema, toProviderTools, validateToolArguments } from "@/lib
 import { AgentError, type McpSession, type McpTool, type ModelMessage } from "@/lib/agent/types";
 import { mcpRequestOptions } from "@/lib/agent/mcp-client";
 import { ConversationNotFoundError, ConversationStore } from "@/lib/agent/conversations";
-import { createOpenAICompatibleCaller, type CompletionCall } from "@/lib/agent/llm";
+import { createOpenAICompatibleCaller, createOpenAICompatibleStreamer, type CompletionCall } from "@/lib/agent/llm";
 import { getAgentConfig } from "@/lib/agent/config";
 import { selectToolsForIntent } from "@/lib/agent/tool-selection";
 import { serializeCompactResult, boundedHistory } from "@/lib/agent/orchestrator";
@@ -94,6 +94,24 @@ describe("tool result and context compaction", () => {
 });
 
 describe("configurable provider boundary", () => {
+  it("accumulates fragmented streaming text, tool calls, and arguments", async () => {
+    const config = { llmApiKey: "secret-key", llmBaseUrl: new URL("https://llm.example/v1"), llmModel: "configured-model", mcpUrl: new URL("https://mcp.example/mcp"), llmTimeoutMs: 3_000, mcpTimeoutMs: 3_000, maxIterations: 2, maxToolCalls: 2, totalTimeoutMs: 5_000 };
+    const chunks = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "Hel" } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "lo", tool_calls: [{ index: 0, id: "call-", function: { name: "echo_", arguments: '{"value":' } }, { index: 1, id: "two", function: { name: "second", arguments: "{}" } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "1", function: { name: "synthetic", arguments: '"ok"}' } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ];
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(new ReadableStream({ start(controller) { chunks.forEach(chunk => controller.enqueue(new TextEncoder().encode(chunk))); controller.close(); } }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    const deltas: string[] = [];
+    const result = await createOpenAICompatibleStreamer(config, fetchMock)([{ role: "user", content: "Hi" }], [convertToolSchema(schema)], 1_000, 1, delta => deltas.push(delta));
+    expect(deltas.join("" )).toBe("Hello");
+    expect(result.message.tool_calls).toEqual([
+      { id: "call-1", type: "function", function: { name: "echo_synthetic", arguments: '{"value":"ok"}' } },
+      { id: "two", type: "function", function: { name: "second", arguments: "{}" } },
+    ]);
+  });
+
   it("requires server-side LLM configuration", () => {
     expect(() => getAgentConfig({} as NodeJS.ProcessEnv)).toThrow("Genie AI is not configured yet.");
   });
@@ -241,5 +259,43 @@ describe("conversation user isolation", () => {
     store.append("user-a", id, [{ role: "user", content: "private context" }]);
     expect(store.history("user-a", id)).toEqual([{ role: "user", content: "private context" }]);
     expect(() => store.history("user-b", id)).toThrow(ConversationNotFoundError);
+  });
+});
+
+describe("multi-turn context construction", () => {
+  it("supports twenty consecutive turns with a stable conversation ID", async () => {
+    const store = new ConversationStore(); const id = store.start("user-a"); const mcp = session({ tools: [] });
+    const complete: CompletionCall = async messages => ({ message: { role: "assistant", content: `answer-${messages.filter(item => item.role === "user").length}` }, finishReason: "stop" });
+    for (let turn = 1; turn <= 20; turn += 1) {
+      const result = await runAgent(`Turn ${turn}`, store.history("user-a", id), { complete, mcp }, limits);
+      store.append("user-a", id, result.turn);
+    }
+    expect(store.history("user-a", id).filter(message => message.role === "user")).toHaveLength(20);
+    expect(store.history("user-a", id).at(-1)).toMatchObject({ role: "assistant", content: "answer-9" });
+  });
+
+  it("retains previous user and assistant turns across requests", async () => {
+    const store = new ConversationStore();
+    const id = store.start("user-a");
+    const mcp = session({ tools: [] });
+    const seen: ModelMessage[][] = [];
+    const complete: CompletionCall = async messages => { seen.push(messages); return { message: { role: "assistant", content: `answer-${seen.length}` }, finishReason: "stop" }; };
+    const first = await runAgent("Find a dosa", [], { complete, mcp }, limits); store.append("user-a", id, first.turn);
+    const second = await runAgent("What about that one?", store.history("user-a", id), { complete, mcp }, limits); store.append("user-a", id, second.turn);
+    await runAgent("How much was the previous dish?", store.history("user-a", id), { complete, mcp }, limits);
+    expect(seen[1]?.map(message => message.role)).toEqual(expect.arrayContaining(["system", "user", "assistant"]));
+    expect(seen[2]?.map(message => message.role)).toEqual(expect.arrayContaining(["system", "user", "assistant"]));
+    expect(seen[2]).toEqual(expect.arrayContaining([{ role: "assistant", content: "answer-1" }, { role: "assistant", content: "answer-2" }]));
+  });
+
+  it("persists tool-call groups as context but never re-executes historical calls", async () => {
+    const store = new ConversationStore(); const id = store.start("user-a"); const mcp = session();
+    const complete: CompletionCall = vi.fn().mockResolvedValueOnce({ message: { role: "assistant", content: null, tool_calls: [call("add_to_cart", '{"dish_id":"D1","quantity":1}', "historical-call")] }, finishReason: "tool_calls" }).mockResolvedValueOnce({ message: { role: "assistant", content: "Added it." }, finishReason: "stop" }).mockResolvedValueOnce({ message: { role: "assistant", content: "The item is still in context." }, finishReason: "stop" });
+    const first = await runAgent("Add the dosa", [], { complete, mcp }, limits); store.append("user-a", id, first.turn);
+    const history = store.history("user-a", id);
+    expect(history.map(message => message.role)).toEqual(["user", "assistant", "tool", "assistant"]);
+    await runAgent("Tell me about that item", history, { complete, mcp }, limits);
+    expect(mcp.callTool).toHaveBeenCalledTimes(1);
+    expect((complete as ReturnType<typeof vi.fn>).mock.calls[2]?.[0]).toEqual(expect.arrayContaining([{ role: "assistant", content: null, tool_calls: [expect.objectContaining({ id: "historical-call" })] }]));
   });
 });

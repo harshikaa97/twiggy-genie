@@ -413,6 +413,33 @@ def test_hard_budget_blocks(client):
     assert r.json()["error"]["code"] == "BUDGET_EXCEEDED"
 
 
+def test_hard_budget_rejects_item_addition_and_quantity_increase(client):
+    c, engine, _ = client
+    token = seed(c, engine)
+    h = bearer(token)
+    assert c.put("/api/cart/budget", headers=h, json={"hard_budget": "150.00"}).status_code == 200
+    added = c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 1})
+    assert added.status_code == 201
+    item_id = added.json()["items"][0]["item_id"]
+    rejected_add = c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 2})
+    rejected_update = c.patch(f"/api/cart/items/{item_id}", headers=h, json={"quantity": 2})
+    assert rejected_add.status_code == rejected_update.status_code == 422
+    assert rejected_add.json()["error"]["code"] == "BUDGET_EXCEEDED"
+    assert c.get("/api/cart", headers=h).json()["items"][0]["quantity"] == 1
+
+
+def test_budget_reduction_preserves_items_and_marks_cart_over_budget(client):
+    c, engine, _ = client
+    token = seed(c, engine)
+    h = bearer(token)
+    c.post("/api/cart/items", headers=h, json={"dish_id": "D1", "quantity": 2})
+    reduced = c.put("/api/cart/budget", headers=h, json={"hard_budget": "150.00"})
+    assert reduced.status_code == 200
+    body = reduced.json()
+    assert body["items"][0]["quantity"] == 2
+    assert body["warnings"] and "exceeds the hard budget" in body["warnings"][0]
+
+
 def test_hard_budget_exact_equality(client):
     c, engine, _ = client
     token = seed(c, engine)

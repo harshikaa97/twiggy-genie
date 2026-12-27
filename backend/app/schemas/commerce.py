@@ -104,6 +104,7 @@ class OrderItemOut(BaseModel):
 class OrderResponse(BaseModel):
     order_id: UUID
     restaurant_id: str
+    restaurant_name: str | None = None
     status: str
     total: Decimal
     currency: str = "INR"
@@ -141,3 +142,5 @@ class OrderTrackingResponse(BaseModel):
     total: Decimal | None = None
     currency: str = "INR"
     delivery_address: str | None = None
+    restaurant_name: str | None = None
+    items: list[OrderItemOut] = Field(default_factory=list)

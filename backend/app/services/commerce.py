@@ -163,6 +163,12 @@ def _build_cart_response(session: Session, cart: Cart | None) -> CartResponse:
                 line_total=line_total,
             )
         )
+    warnings = []
+    if cart.hard_budget is not None and subtotal > cart.hard_budget:
+        warnings.append(
+            f"Cart total ({subtotal:.2f}) exceeds the hard budget ({cart.hard_budget:.2f}). "
+            "Reduce or remove items before checkout."
+        )
     return CartResponse(
         cart_id=cart.id,
         restaurant_id=cart.restaurant_id,
@@ -171,8 +177,21 @@ def _build_cart_response(session: Session, cart: Cart | None) -> CartResponse:
         subtotal=subtotal,
         total=subtotal,
         hard_budget=cart.hard_budget,
-        warnings=[],
+        warnings=warnings,
     )
+
+
+def _reject_budget_increase(cart: Cart, previous_total: Decimal, proposed_total: Decimal) -> None:
+    if cart.hard_budget is not None and proposed_total > cart.hard_budget and proposed_total > previous_total:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "error": {
+                    "code": "BUDGET_EXCEEDED",
+                    "message": "This change would exceed the active hard budget. Reduce the quantity or remove an item first.",
+                }
+            },
+        )
 
 
 def _validate_cart(
@@ -294,6 +313,7 @@ def add_cart_item(session: Session, user_id: UUID, dish_id: str, quantity: int) 
         )
 
     cart = get_or_create_active_cart(session, user_id)
+    previous_total = _cart_subtotal(session, cart.id)
 
     # If cart has a different restaurant, that's a conflict on add? We allow setting if empty.
     if cart.restaurant_id is not None and cart.restaurant_id != restaurant.id:
@@ -313,6 +333,7 @@ def add_cart_item(session: Session, user_id: UUID, dish_id: str, quantity: int) 
 
     add_item(session, cart, dish_id, quantity)
     bump_version(cart)
+    _reject_budget_increase(cart, previous_total, _cart_subtotal(session, cart.id))
 
     profile = _get_profile(session, user_id)
 
@@ -344,8 +365,10 @@ def update_cart_item(session: Session, user_id: UUID, item_id: UUID, quantity: i
             status_code=status.HTTP_404_NOT_FOUND, detail={"error": {"code": "cart_item_not_found"}}
         )
 
+    previous_total = _cart_subtotal(session, cart.id)
     update_item_quantity(session, item_id, quantity)
     bump_version(cart)
+    _reject_budget_increase(cart, previous_total, _cart_subtotal(session, cart.id))
 
     restaurant = load_restaurant(session, cart.restaurant_id) if cart.restaurant_id else None
     profile = _get_profile(session, user_id)
@@ -933,12 +956,14 @@ def get_order_service(session: Session, user_id: UUID, order_id: UUID) -> OrderR
         )
 
     items = order_items(session, order.id)
+    restaurant = load_restaurant(session, order.restaurant_id)
     simulated_status = order_simulator.simulate_status(
         placed_at=order.placed_at, order=order, settings=get_settings()
     )
     return OrderResponse(
         order_id=order.id,
         restaurant_id=order.restaurant_id,
+        restaurant_name=restaurant.name if restaurant else None,
         status=simulated_status,
         total=order.total_amount,
         currency="INR",
@@ -968,6 +993,7 @@ def list_orders_service(
             {
                 "order_id": o.id,
                 "restaurant_id": o.restaurant_id,
+                "restaurant_name": (load_restaurant(session, o.restaurant_id).name if load_restaurant(session, o.restaurant_id) else None),
                 "status": order_simulator.simulate_status(
                     placed_at=o.placed_at, order=o, settings=settings
                 ),

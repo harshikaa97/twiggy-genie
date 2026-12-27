@@ -1,12 +1,14 @@
 import { GENIE_SYSTEM_PROMPT } from "@/lib/genie-prompt";
-import { AgentError, type AgentResponse, type McpCallResult, type McpSession, type ModelMessage, type ToolActivity } from "@/lib/agent/types";
+import { AgentError, type AgentResponse, type GenieStreamEvent, type McpCallResult, type McpSession, type ModelMessage, type ToolActivity } from "@/lib/agent/types";
 import { validateToolArguments, toProviderTools } from "@/lib/agent/schema";
 import { selectToolsForIntent } from "@/lib/agent/tool-selection";
-import type { CompletionCall } from "@/lib/agent/llm";
+import type { CompletionCall, StreamingCompletionCall } from "@/lib/agent/llm";
 
 const MUTATION_TOOLS = new Set(["add_to_cart", "update_cart_item", "remove_cart_item", "clear_cart", "set_cart_budget", "update_profile", "preview_order"]);
 const MAX_TOOL_RESULT_CHARS = 12_000;
 const MAX_ARGUMENT_CHARS = 16_000;
+const MAX_CONTEXT_TURNS = 8;
+const MAX_CONTEXT_CHARS = 24_000;
 
 function safeValue(value: unknown, depth = 0): unknown {
   if (depth > 12) return "[nested data omitted]";
@@ -101,7 +103,7 @@ export function boundedHistory(history: ModelMessage[]): ModelMessage[] {
   let chars = 0;
   for (const turn of valid.reverse()) {
     const size = turn.reduce((sum, message) => sum + (message.role === "tool" ? message.content.length : message.content?.length ?? 0), 0);
-    if (chosen.length >= 3 || chars + size > 14_000) continue;
+    if (chosen.length >= MAX_CONTEXT_TURNS || chars + size > MAX_CONTEXT_CHARS) continue;
     chosen.unshift(turn); chars += size;
   }
   return chosen.flat();
@@ -120,9 +122,9 @@ function boundedDiscoveryArgs(name: string, args: Record<string, unknown>, messa
 }
 
 export type OrchestrationLimits = { maxIterations: number; maxToolCalls: number; totalTimeoutMs: number; llmTimeoutMs: number; mcpTimeoutMs: number };
-export type OrchestrationDeps = { complete: CompletionCall; mcp: McpSession; now?: () => number };
+export type OrchestrationDeps = { complete: CompletionCall; completeStream?: StreamingCompletionCall; mcp: McpSession; now?: () => number };
 
-export async function runAgent(userMessage: string, history: ModelMessage[], deps: OrchestrationDeps, limits: OrchestrationLimits): Promise<AgentResponse> {
+export async function runAgent(userMessage: string, history: ModelMessage[], deps: OrchestrationDeps, limits: OrchestrationLimits, emit?: (event: GenieStreamEvent) => void): Promise<AgentResponse> {
   const started = (deps.now ?? Date.now)();
   const deadline = started + limits.totalTimeoutMs;
   const contextHistory = boundedHistory(history);
@@ -131,6 +133,7 @@ export async function runAgent(userMessage: string, history: ModelMessage[], dep
   const exposedNames = new Set(providerTools.map(tool => tool.function.name));
   const definitions = new Map(deps.mcp.tools.filter(tool => exposedNames.has(tool.name)).map(tool => [tool.name, tool]));
   const messages: ModelMessage[] = [{ role: "system", content: GENIE_SYSTEM_PROMPT }, ...contextHistory, { role: "user", content: userMessage }];
+  const turnStartIndex = messages.length - 1;
   const activities: ToolActivity[] = [];
   let totalCalls = 0;
   const successfulMutationNames: string[] = [];
@@ -140,13 +143,17 @@ export async function runAgent(userMessage: string, history: ModelMessage[], dep
     const remaining = deadline - (deps.now ?? Date.now)();
     if (remaining <= 0) throw new AgentError("agent_timeout", "Genie took too long to reach the food service. Please try again.", 504);
     let completion;
-    try { completion = await deps.complete(messages, providerTools, Math.min(limits.llmTimeoutMs, remaining), iteration + 1); }
+    try {
+      completion = deps.completeStream && emit
+        ? await deps.completeStream(messages, providerTools, Math.min(limits.llmTimeoutMs, remaining), iteration + 1, delta => emit({ type: "assistant_text_delta", delta }))
+        : await deps.complete(messages, providerTools, Math.min(limits.llmTimeoutMs, remaining), iteration + 1);
+    }
     catch (error) { if (error instanceof AgentError) throw new AgentError(error.code, error.message, error.status, { ...error.diagnostics, completedMutations: successfulMutationNames }); throw new AgentError("llm_unavailable", "Genie could not reach its AI service. Please try again shortly.", 503, { stage: "llm_request", iteration: iteration + 1, exceptionType: error instanceof Error ? error.name : "UnknownError", completedMutations: successfulMutationNames }); }
     messages.push(completion.message);
     const calls = completion.message.tool_calls ?? [];
     if (calls.length === 0) {
       if (!completion.message.content?.trim()) throw new AgentError("llm_empty_response", "Genie could not prepare a response. Please try again.");
-      return { text: completion.message.content, messages, activities };
+      return { text: completion.message.content, messages, turn: messages.slice(turnStartIndex), activities };
     }
     if (totalCalls + calls.length > limits.maxToolCalls) throw new AgentError("tool_limit", "Genie reached its safe tool-use limit. Please try a more focused request.", 429);
 
@@ -154,15 +161,17 @@ export async function runAgent(userMessage: string, history: ModelMessage[], dep
     for (const call of calls) {
       totalCalls += 1;
       const name = call.function.name;
+      emit?.({ type: "tool_started", toolName: safeToolName(name) });
       const tool = definitions.get(name);
       if (!tool || name === "confirm_order" || name === "place_order") {
         activities.push({ toolName: safeToolName(name), status: "rejected" });
+        emit?.({ type: "tool_failed", toolName: safeToolName(name) });
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ error: "This tool is not available to the assistant." }) });
         continue;
       }
       let args: Record<string, unknown>;
       try { args = boundedDiscoveryArgs(name, validateToolArguments(tool, parseArguments(call.function.arguments)), userMessage); }
-      catch { activities.push({ toolName: name, status: "rejected" }); messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ error: "Tool arguments were rejected by server validation." }) }); continue; }
+      catch { activities.push({ toolName: name, status: "rejected" }); emit?.({ type: "tool_failed", toolName: name }); messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ error: "Tool arguments were rejected by server validation." }) }); continue; }
 
       const left = deadline - (deps.now ?? Date.now)();
       if (left <= 0) throw new AgentError("agent_timeout", "Genie took too long while checking the food service. Please try again.", 504);
@@ -180,6 +189,14 @@ export async function runAgent(userMessage: string, history: ModelMessage[], dep
         }
         activities.push({ toolName: name, status: result.isError ? "failed" : "complete" });
         const compactResult = serializeCompactResult(result);
+        if (result.isError) emit?.({ type: "tool_failed", toolName: name });
+        else {
+          const safeResult = resultData(result);
+          emit?.({ type: "tool_completed", toolName: name, result: safeResult });
+          if (["search_restaurants", "get_restaurant", "get_restaurant_menu", "get_dish"].includes(name)) emit?.({ type: "catalogue_results_available", result: safeResult });
+          if (name === "preview_order") emit?.({ type: "order_preview_available", preview: safeResult });
+          if (MUTATION_TOOLS.has(name) && name !== "preview_order") emit?.({ type: "cart_changed" });
+        }
         if (!result.isError && !MUTATION_TOOLS.has(name)) completedReads.add(readKey);
         if (!result.isError && MUTATION_TOOLS.has(name)) successfulMutationNames.push(name);
         messages.push({ role: "tool", tool_call_id: call.id, content: compactResult });
@@ -191,6 +208,7 @@ export async function runAgent(userMessage: string, history: ModelMessage[], dep
           throw new AgentError("mutation_outcome_uncertain", "A cart or preview request may have reached the service. Genie did not retry it. Please review your cart and try again if needed.", 503, { stage: "mcp_tool", iteration: iteration + 1, toolName: name, exceptionType: error instanceof Error ? error.name : "UnknownError", upstreamStatus: typeof statusValue === "number" && statusValue >= 100 && statusValue <= 599 ? statusValue : undefined, providerCode: typeof codeValue === "string" && /^[a-zA-Z0-9_.-]{1,80}$/.test(codeValue) ? codeValue : undefined });
         }
         activities.push({ toolName: name, status: "failed" });
+        emit?.({ type: "tool_failed", toolName: name });
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ error: "The MCP service could not complete this request. Do not assume it succeeded." }) });
       }
     }

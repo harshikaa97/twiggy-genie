@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.accounts import router as accounts_router
 from app.api.cart import router as cart_router
+from app.api.conversations import router as conversations_router
 from app.api.discovery import router as discovery_router
 from app.api.orders import router as orders_router
 from app.core.config import Settings, get_settings
@@ -30,6 +31,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(cart_router)
     app.include_router(discovery_router)
     app.include_router(orders_router)
+    app.include_router(conversations_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

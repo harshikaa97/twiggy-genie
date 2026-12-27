@@ -4,6 +4,7 @@ from enum import StrEnum
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, validates
 
 
@@ -54,6 +55,26 @@ class User(Timestamps, Base):
     @validates("email")
     def normalize_email(self, key: str, value: str) -> str:
         return value.strip().lower()
+
+
+class GenieConversation(Timestamps, Base):
+    __tablename__ = "genie_conversations"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(sa.ForeignKey("users.id", ondelete="CASCADE"), index=True)
+
+
+class GenieConversationTurn(Base):
+    __tablename__ = "genie_conversation_turns"
+    __table_args__ = (
+        sa.UniqueConstraint("conversation_id", "sequence", name="uq_genie_conversation_turn"),
+        sa.Index("ix_genie_conversation_turns_conversation", "conversation_id", "sequence"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    conversation_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("genie_conversations.id", ondelete="CASCADE")
+    )
+    sequence: Mapped[int]
+    messages: Mapped[list] = mapped_column(postgresql.JSONB)
 
 
 class Profile(Timestamps, Base):
