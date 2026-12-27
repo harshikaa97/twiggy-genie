@@ -39,11 +39,18 @@ export function getAgentConfig(env: NodeJS.ProcessEnv = process.env): AgentConfi
   if (!llmApiKey || !llmModel || !llmBaseUrl || placeholder(llmApiKey) || placeholder(llmModel) || placeholder(llmBaseUrl)) {
     throw new AgentError("configuration_error", "Genie AI is not configured yet. Please try again later.", 503);
   }
+  const production = env.NODE_ENV === "production" || env.APP_ENV === "production";
+  const mcpValue = env.MCP_SERVER_URL?.trim();
+  if (production && !mcpValue) throw new AgentError("configuration_error", "Genie MCP service is not configured. Please try again later.", 503);
+  const mcpUrl = serviceUrl("MCP_SERVER_URL", mcpValue, production ? undefined : "http://127.0.0.1:8001/mcp");
+  if (production && mcpUrl.protocol !== "https:") throw new AgentError("configuration_error", "MCP_SERVER_URL must use HTTPS in production.", 503);
+  const mcpPath = mcpUrl.pathname.replace(/\/$/, "");
+  if (mcpPath !== "/mcp") throw new AgentError("configuration_error", "MCP_SERVER_URL must use the /mcp Streamable HTTP endpoint.", 503);
   return {
     llmApiKey,
     llmBaseUrl: serviceUrl("LLM_BASE_URL", llmBaseUrl),
     llmModel,
-    mcpUrl: serviceUrl("MCP_SERVER_URL", env.MCP_SERVER_URL, "http://127.0.0.1:8001/mcp"),
+    mcpUrl,
     llmTimeoutMs: boundedInt(env.LLM_REQUEST_TIMEOUT_MS, 30_000, 1_000, 60_000),
     mcpTimeoutMs: boundedInt(env.MCP_REQUEST_TIMEOUT_MS, 45_000, 1_000, 60_000),
     maxIterations: boundedInt(env.AGENT_MAX_ITERATIONS, 5, 1, 8),

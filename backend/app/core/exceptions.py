@@ -43,6 +43,7 @@ APPROVED_HTTP_ERRORS = {
     "user_not_found": "User not found.",
     "cart_item_not_found": "Cart item not found.",
     "order_not_found": "Order not found.",
+    "conversation_not_found": "Conversation not found.",
     "preview_not_found": "Preview not found.",
     "confirmation_not_confirmed": "Confirmation was not accepted.",
     "invalid_stage": "Invalid confirmation stage.",

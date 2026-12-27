@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { runAgent } from "@/lib/agent/orchestrator";
 import { convertToolSchema, toProviderTools, validateToolArguments } from "@/lib/agent/schema";
 import { AgentError, type McpSession, type McpTool, type ModelMessage } from "@/lib/agent/types";
-import { mcpRequestOptions } from "@/lib/agent/mcp-client";
+import { classifyMcpFailure, mcpRequestOptions } from "@/lib/agent/mcp-client";
 import { ConversationNotFoundError, ConversationStore } from "@/lib/agent/conversations";
 import { createOpenAICompatibleCaller, createOpenAICompatibleStreamer, type CompletionCall } from "@/lib/agent/llm";
 import { getAgentConfig } from "@/lib/agent/config";
@@ -114,6 +114,20 @@ describe("configurable provider boundary", () => {
 
   it("requires server-side LLM configuration", () => {
     expect(() => getAgentConfig({} as NodeJS.ProcessEnv)).toThrow("Genie AI is not configured yet.");
+  });
+
+  it("requires MCP_SERVER_URL in production and validates its transport path", () => {
+    const base = { NODE_ENV: "production", APP_ENV: "production", LLM_API_KEY: "server-key", LLM_BASE_URL: "https://llm.test/v1", LLM_MODEL: "model" } as NodeJS.ProcessEnv;
+    expect(() => getAgentConfig(base)).toThrow("MCP service is not configured");
+    expect(() => getAgentConfig({ ...base, MCP_SERVER_URL: "https://mcp.test/" })).toThrow("/mcp Streamable HTTP endpoint");
+    expect(() => getAgentConfig({ ...base, MCP_SERVER_URL: "http://127.0.0.1:8001/mcp" })).toThrow("HTTPS in production");
+    expect(getAgentConfig({ ...base, MCP_SERVER_URL: "https://mcp.test/mcp" }).mcpUrl.pathname).toBe("/mcp");
+  });
+
+  it("classifies MCP transport failures without exposing their text", () => {
+    expect(classifyMcpFailure(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }))).toBe("connection_refused");
+    expect(classifyMcpFailure(new Error("getaddrinfo ENOTFOUND mcp.example"))).toBe("dns");
+    expect(classifyMcpFailure(new Error("HTTP 401 from endpoint"))).toBe("http_rejection");
   });
 
   it("uses configured endpoint, key, and model without adding tool credentials to messages", async () => {

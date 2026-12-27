@@ -59,18 +59,21 @@ export class PersistentConversationStore {
     catch { throw new ConversationStorageError("Conversation storage is temporarily unavailable."); }
   }
   private async json(response: Response) {
-    if (response.status === 404) throw new ConversationNotFoundError("Conversation was not found.");
+    let body: unknown;
+    try { body = await response.json(); } catch { body = undefined; }
+    const code = body && typeof body === "object" && !Array.isArray(body) ? (body as { error?: { code?: unknown } }).error?.code : undefined;
+    if (response.status === 404 && code === "conversation_not_found") throw new ConversationNotFoundError("Conversation was not found.");
     if (!response.ok) throw new ConversationStorageError("Conversation storage is temporarily unavailable.");
-    return await response.json() as Record<string, unknown>;
+    return body as Record<string, unknown> | unknown[];
   }
   async start(_ownerId: string, token: string): Promise<string> {
     const body = await this.json(await this.request("/conversations", { method: "POST" }, token));
-    if (typeof body.id !== "string") throw new ConversationStorageError("Conversation storage returned an invalid ID.");
+    if (!body || Array.isArray(body) || typeof body.id !== "string") throw new ConversationStorageError("Conversation storage returned an invalid ID.");
     return body.id;
   }
   async history(_ownerId: string, id: string, token: string): Promise<ModelMessage[]> {
     const body = await this.json(await this.request(`/conversations/${encodeURIComponent(id)}`, {}, token));
-    return Array.isArray(body.messages) ? body.messages as ModelMessage[] : [];
+    return body && !Array.isArray(body) && Array.isArray(body.messages) ? body.messages as ModelMessage[] : [];
   }
   async list(_ownerId: string, token: string) {
     const response = await this.request("/conversations", {}, token);

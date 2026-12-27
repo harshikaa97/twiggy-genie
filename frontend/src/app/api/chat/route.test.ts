@@ -8,7 +8,7 @@ vi.mock("@/lib/agent/mcp-client", () => ({ openMcpSession: mocks.openMcpSession 
 vi.mock("@/lib/agent/orchestrator", () => ({ runAgent: mocks.runAgent }));
 vi.mock("@/lib/agent/llm", () => ({ callOpenAICompatible: mocks.callOpenAICompatible }));
 
-import { POST } from "@/app/api/chat/route";
+import { GET, POST } from "@/app/api/chat/route";
 import { AgentError } from "@/lib/agent/types";
 
 const request = (body: unknown, origin = "http://localhost:3000") => new NextRequest("http://localhost:3000/api/chat", {
@@ -16,6 +16,7 @@ const request = (body: unknown, origin = "http://localhost:3000") => new NextReq
   headers: { origin, host: "localhost:3000", "content-type": "application/json" },
   body: JSON.stringify(body),
 });
+const historyRequest = () => new NextRequest("http://localhost:3000/api/chat", { method: "GET", headers: { host: "localhost:3000" } });
 
 describe("chat route authentication boundary", () => {
   beforeEach(() => { mocks.sessionToken.mockReset(); mocks.upstream.mockReset(); mocks.openMcpSession.mockReset(); mocks.runAgent.mockReset(); });
@@ -27,6 +28,14 @@ describe("chat route authentication boundary", () => {
     expect(mocks.upstream).not.toHaveBeenCalled();
     expect(mocks.openMcpSession).not.toHaveBeenCalled();
     expect(mocks.runAgent).not.toHaveBeenCalled();
+  });
+
+  it("allows authenticated read-only history restoration without Origin", async () => {
+    mocks.sessionToken.mockResolvedValue("private-user-bearer");
+    mocks.upstream.mockResolvedValueOnce(new Response(JSON.stringify({ id: "verified-user" }), { status: 200 })).mockResolvedValueOnce(new Response("[]", { status: 200 }));
+    const response = await GET(historyRequest());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ conversations: [] });
   });
 
   it("rejects cross-origin requests before reading the session", async () => {
@@ -75,6 +84,23 @@ describe("chat route authentication boundary", () => {
       expect(response.headers.get("x-correlation-id")).toBe(body.error.correlationId);
       const diagnostic = JSON.parse(String(log.mock.calls[0]?.[0])) as Record<string, unknown>;
       expect(diagnostic).toMatchObject({ stage: "llm_request", iteration: 2, upstreamStatus: 429, providerCode: "rate_limit_exceeded", toolCount: 18, toolSchemaChars: 800 });
+      expect(JSON.stringify(diagnostic)).not.toContain("private-user-bearer");
+    } finally { log.mockRestore(); }
+  });
+
+  it("logs a sanitized MCP failure category", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    mocks.sessionToken.mockResolvedValue("private-user-bearer");
+    mocks.upstream.mockResolvedValueOnce(new Response(JSON.stringify({ id: "verified-user" }), { status: 200 })).mockResolvedValueOnce(new Response(JSON.stringify({ id: "00000000-0000-4000-8000-000000000003" }), { status: 201 }));
+    mocks.getAgentConfig.mockReturnValue({ mcpUrl: new URL("https://mcp.example/mcp"), mcpTimeoutMs: 1_000, llmTimeoutMs: 1_000, maxIterations: 2, maxToolCalls: 3, totalTimeoutMs: 4_000 });
+    mocks.openMcpSession.mockRejectedValue(new AgentError("mcp_unavailable", "safe MCP message", 503, { stage: "mcp_connect", mcpFailureCategory: "connection_refused", exceptionType: "TypeError", upstreamStatus: 503 }));
+    try {
+      const response = await POST(request({ message: "Find dinner" }));
+      const body = await response.json() as { error: { correlationId: string } };
+      expect(response.status).toBe(503);
+      expect(body.error.correlationId).toBeTruthy();
+      const diagnostic = JSON.parse(String(log.mock.calls[0]?.[0])) as Record<string, unknown>;
+      expect(diagnostic).toMatchObject({ stage: "mcp_connect", mcpFailureCategory: "connection_refused", upstreamStatus: 503 });
       expect(JSON.stringify(diagnostic)).not.toContain("private-user-bearer");
     } finally { log.mockRestore(); }
   });

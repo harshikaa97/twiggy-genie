@@ -35,7 +35,7 @@ export type McpSession = {
 export type AgentResponse = { text: string; messages: ModelMessage[]; turn: ModelMessage[]; activities: ToolActivity[] };
 
 export class AgentError extends Error {
-  constructor(readonly code: string, message: string, readonly status = 502, readonly diagnostics: { stage?: string; iteration?: number; toolName?: string; upstreamStatus?: number; providerCode?: string; retryAfter?: string; exceptionType?: string; requestChars?: number; toolSchemaChars?: number; toolResultChars?: number; messageCount?: number; toolCount?: number; rateLimitRemainingTokens?: string; rateLimitResetTokens?: string; completedMutations?: string[] } = {}) {
+  constructor(readonly code: string, message: string, readonly status = 502, readonly diagnostics: { stage?: string; iteration?: number; toolName?: string; upstreamStatus?: number; providerCode?: string; retryAfter?: string; exceptionType?: string; mcpFailureCategory?: string; requestChars?: number; toolSchemaChars?: number; toolResultChars?: number; messageCount?: number; toolCount?: number; rateLimitRemainingTokens?: string; rateLimitResetTokens?: string; completedMutations?: string[] } = {}) {
     super(message);
     this.name = "AgentError";
   }

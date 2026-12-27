@@ -16,7 +16,7 @@ const MAX_BODY_BYTES = 20_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function GET(request: NextRequest) {
-  if (!hasSameOrigin(request)) return NextResponse.json({ error: { code: "csrf_rejected", message: "Request origin could not be verified." } }, { status: 403 });
+  if (!hasSameOrigin(request, { allowMissingOrigin: true })) return NextResponse.json({ error: { code: "csrf_rejected", message: "Request origin could not be verified." } }, { status: 403 });
   const token = await sessionToken();
   if (!token) return NextResponse.json({ error: { code: "authentication_required", message: "Please sign in to view chat history." } }, { status: 401 });
   const identityResponse = await upstream("/auth/me", {}, token);
@@ -136,7 +136,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     if (error instanceof AgentError) {
       const details = error.diagnostics;
-      diagnose(details.stage ?? stage, { iteration: details.iteration, toolName: details.toolName, upstreamStatus: details.upstreamStatus, providerCode: details.providerCode, retryAfter: details.retryAfter, exceptionType: details.exceptionType, errorCode: error.code, requestChars: details.requestChars, toolSchemaChars: details.toolSchemaChars, toolResultChars: details.toolResultChars, messageCount: details.messageCount, toolCount: details.toolCount, rateLimitRemainingTokens: details.rateLimitRemainingTokens, rateLimitResetTokens: details.rateLimitResetTokens, mutationMayHaveCompleted: Boolean(details.completedMutations?.length) });
+      diagnose(details.stage ?? stage, { iteration: details.iteration, toolName: details.toolName, upstreamStatus: details.upstreamStatus, providerCode: details.providerCode, retryAfter: details.retryAfter, exceptionType: details.exceptionType, mcpFailureCategory: details.mcpFailureCategory, errorCode: error.code, requestChars: details.requestChars, toolSchemaChars: details.toolSchemaChars, toolResultChars: details.toolResultChars, messageCount: details.messageCount, toolCount: details.toolCount, rateLimitRemainingTokens: details.rateLimitRemainingTokens, rateLimitResetTokens: details.rateLimitResetTokens, mutationMayHaveCompleted: Boolean(details.completedMutations?.length) });
       const headers = new Headers({ "x-correlation-id": correlationId });
       if (details.retryAfter) headers.set("retry-after", details.retryAfter);
       const mutationMayHaveCompleted = Boolean(details.completedMutations?.length) || error.code === "mutation_outcome_uncertain";
