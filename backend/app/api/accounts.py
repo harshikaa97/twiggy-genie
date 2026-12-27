@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
@@ -69,4 +69,6 @@ def patch(body: ProfileUpdate, db: DB, user: Identity):
 
 @router.post("/eval/token")
 def eval_token(body: EvalTokenRequest, db: DB, settings: Config) -> EvalTokenResponse:
+    if not settings.evaluation_tokens_enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     return EvalTokenResponse(token=accounts.evaluation(db, settings, body))

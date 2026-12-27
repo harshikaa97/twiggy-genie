@@ -4,11 +4,21 @@ from enum import StrEnum
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, validates
 
 
 class Base(DeclarativeBase):
     pass
+
+
+class OrderStatus(StrEnum):
+    placed = "PLACED"
+    accepted = "ACCEPTED"
+    preparing = "PREPARING"
+    out_for_delivery = "OUT_FOR_DELIVERY"
+    delivered = "DELIVERED"
+    cancelled = "CANCELLED"
 
 
 class Diet(StrEnum):
@@ -45,6 +55,26 @@ class User(Timestamps, Base):
     @validates("email")
     def normalize_email(self, key: str, value: str) -> str:
         return value.strip().lower()
+
+
+class GenieConversation(Timestamps, Base):
+    __tablename__ = "genie_conversations"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(sa.ForeignKey("users.id", ondelete="CASCADE"), index=True)
+
+
+class GenieConversationTurn(Base):
+    __tablename__ = "genie_conversation_turns"
+    __table_args__ = (
+        sa.UniqueConstraint("conversation_id", "sequence", name="uq_genie_conversation_turn"),
+        sa.Index("ix_genie_conversation_turns_conversation", "conversation_id", "sequence"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    conversation_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("genie_conversations.id", ondelete="CASCADE")
+    )
+    sequence: Mapped[int]
+    messages: Mapped[list] = mapped_column(postgresql.JSONB)
 
 
 class Profile(Timestamps, Base):
@@ -144,6 +174,7 @@ class Cart(Timestamps, Base):
             "user_id",
             unique=True,
             postgresql_where=sa.text("status = 'active'"),
+            sqlite_where=sa.text("status = 'active'"),
         ),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -151,6 +182,7 @@ class Cart(Timestamps, Base):
     restaurant_id: Mapped[str | None] = mapped_column(sa.ForeignKey("restaurants.id"))
     version: Mapped[int] = mapped_column(server_default="1")
     status: Mapped[str] = mapped_column(server_default="active")
+    hard_budget: Mapped[Decimal | None] = mapped_column(sa.Numeric(12, 2), nullable=True)
 
 
 class CartItem(Base):
@@ -181,6 +213,9 @@ class OrderConfirmation(Base):
     cart_total: Mapped[Decimal] = mapped_column(sa.Numeric(12, 2))
     cart_snapshot_hash: Mapped[str]
     confirmation_stage: Mapped[str]
+    preview_id: Mapped[UUID | None] = mapped_column(
+        sa.ForeignKey("order_previews.id"), nullable=True
+    )
     expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
@@ -217,6 +252,29 @@ class Order(Timestamps, Base):
         sa.DateTime(timezone=True), server_default=sa.func.now()
     )
     cancelled_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+
+
+class OrderPreview(
+    Base,
+):
+    __tablename__ = "order_previews"
+    __table_args__ = (sa.CheckConstraint("total >= 0", name="ck_order_previews_total"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(sa.ForeignKey("users.id"))
+    cart_id: Mapped[UUID] = mapped_column(sa.ForeignKey("carts.id"))
+    cart_version: Mapped[int] = mapped_column(server_default="1")
+    cart_snapshot_hash: Mapped[str]
+    subtotal: Mapped[Decimal] = mapped_column(sa.Numeric(12, 2))
+    total: Mapped[Decimal] = mapped_column(sa.Numeric(12, 2))
+    estimated_delivery_minutes: Mapped[int] = mapped_column(server_default="0")
+    required_confirmation_stages: Mapped[str] = mapped_column(
+        sa.String(64)
+    )  # JSON string: ["ordinary", "high_value"]
+    expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), server_default=sa.func.now()
+    )
 
 
 class OrderItem(Base):

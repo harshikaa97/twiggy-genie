@@ -14,6 +14,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.guardrails.allergens import allergen
 from app.models import Diet
 from app.schemas.catalogue import Allergen
 
@@ -38,22 +39,6 @@ def email_address(value: str) -> str:
             or label.endswith("-")
         ):
             raise ValueError("Invalid email domain")
-    return value
-
-
-ALIASES = {
-    "peanuts": "peanut",
-    "tree_nuts": "tree_nut",
-    "milk": "dairy",
-    "eggs": "egg",
-    "soya": "soy",
-}
-
-
-def allergen(value):
-    if isinstance(value, str):
-        key = "_".join(value.lower().split())
-        return ALIASES.get(key, key)
     return value
 
 

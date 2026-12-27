@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+.venv
+venv
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/*.pyc
+dataset
+docs
+README.md
+ARCHITECTURE.md

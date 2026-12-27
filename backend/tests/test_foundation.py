@@ -10,7 +10,7 @@ from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
 
-from app.core.config import ROOT, Settings
+from app.core.config import ROOT, Settings, validate_production_settings
 from app.main import create_app
 from app.models import Base, Diet, User, VegType
 
@@ -46,9 +46,80 @@ def test_settings(monkeypatch, tmp_path):
         Settings(_env_file=None)
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            [" https://list.example.com ", "http://localhost:3000"],
+            ["https://list.example.com", "http://localhost:3000"],
+        ),
+        (
+            '["https://json.example.com", "http://localhost:3000"]',
+            ["https://json.example.com", "http://localhost:3000"],
+        ),
+        (" https://single.example.com ", ["https://single.example.com"]),
+        ('"https://quoted.example.com"', ["https://quoted.example.com"]),
+        ("'https://quoted.example.com'", ["https://quoted.example.com"]),
+        (
+            "'https://one.example.com, https://two.example.com'",
+            ["https://one.example.com", "https://two.example.com"],
+        ),
+        (
+            "'[\"https://json.example.com\"]'",
+            ["https://json.example.com"],
+        ),
+        (
+            "https://one.example.com, http://two.example.com",
+            ["https://one.example.com", "http://two.example.com"],
+        ),
+        ("   ", []),
+    ],
+)
+def test_cors_origins_supported_formats(raw, expected):
+    assert Settings(_env_file=None, cors_origins=raw).cors_origins == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '["https://example.com",]',
+        '["https://example.com", 1]',
+        '"https://example.com',
+        "'https://example.com\"",
+        "ftp://example.com",
+        "https://example.com/path",
+        "https://",
+    ],
+)
+def test_cors_origins_reject_invalid_values(raw):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, cors_origins=raw)
+
+
+def test_cors_origins_environment_overrides_env_file(monkeypatch, tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text('CORS_ORIGINS=["https://file.example.com"]\n', encoding="utf-8")
+    monkeypatch.setenv("CORS_ORIGINS", "https://environment.example.com, http://localhost:3000")
+    settings = Settings(_env_file=env_file)
+    assert settings.cors_origins == ["https://environment.example.com", "http://localhost:3000"]
+
+
+def test_production_cors_validation_rejects_empty_and_wildcard():
+    common = {
+        "_env_file": None,
+        "app_env": "production",
+        "database_url": "postgresql+psycopg://deploy.example/twiggy_genie",
+        "jwt_secret_key": "a-random-production-secret-that-is-long-enough",
+    }
+    with pytest.raises(ValueError, match="explicit origin"):
+        validate_production_settings(Settings(**common, cors_origins=[]))
+    with pytest.raises(ValueError, match="wildcard"):
+        validate_production_settings(Settings(**common, cors_origins=["*"]))
+
+
 def test_types_and_relationships():
     tables = Base.metadata.tables
-    assert len(tables) == 10
+    assert len(tables) == 13
     assert {x.value for x in Diet} == {"veg", "jain", "nonveg", "eggetarian"}
     assert {x.value for x in VegType} == {"veg", "egg", "nonveg"}
     assert User(email=" EXAMPLE@Example.COM ").email == "example@example.com"
@@ -89,7 +160,7 @@ def test_postgres_revision_offline(monkeypatch):
             "default_budget >= 0",
         ]:
             assert constraint in sql
-        command.downgrade(config, "0001_foundation:base", sql=True)
+        command.downgrade(config, "head:base", sql=True)
         for table in Base.metadata.tables:
             assert f"DROP TABLE {table};" in out.getvalue()
     finally:
