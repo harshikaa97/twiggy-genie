@@ -1,0 +1,14 @@
+{
+  "preview_created": true,
+  "mcp": {
+    "mcp_confirm_is_error": true,
+    "mcp_confirm_code": "confirmation_required",
+    "mcp_place_is_error": true,
+    "mcp_place_code": "order_placement_disabled",
+    "mcp_confirm_exposed_token": false,
+    "mcp_place_exposed_token": false
+  },
+  "trusted_commerce_placement_status": 201,
+  "trusted_commerce_placement_succeeded": true,
+  "conclusion": "MCP clients cannot confirm or place orders; valid confirmation IDs work only through the trusted Commerce checkout path."
+}

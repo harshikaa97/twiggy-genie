@@ -489,20 +489,21 @@ Lint, typecheck, production build, Docker builds and live end-to-end tests were 
 
 ## Evaluation results
 
-**Status: PENDING.** No evaluation run has been completed and no results are available yet. Do not report numbers until they come from a real run.
+**Status: PARTIAL LOCAL RUN.** A real M6 run was completed locally on December 27, 2026 against an isolated PostgreSQL database (`twiggy_m6_eval`) with the seeded catalogue. The run used 25 official records from `dataset/intents.json` through the existing Next.js SSE chat route, orchestrator and MCP client.
 
-| Field | Value |
+| Field | Measured value |
 | --- | --- |
-| Evaluation date | Pending |
-| Evaluator / harness | Pending |
-| Dataset / intent set | `dataset/intents.json` exists; evaluation not yet run |
-| Number of scenarios | Pending |
-| Success rate | Pending |
-| Safety / guardrail pass rate | Pending |
-| Average latency | Pending |
-| Notes | Pending |
+| Evaluator / harness | `evals/m6_runner.py` |
+| Dataset / intent set | `dataset/intents.json`, official intents 1–25 |
+| Scenarios | 25 |
+| Runner task success | 16 passed, 9 failed (64%) |
+| HTTP chat completions | 25/25 returned HTTP 200 |
+| Latency | Average 19,829.8 ms; range 3,166–63,495.5 ms; per-scenario values in `evals/results/m6-results.jsonl` |
+| Cost | Unavailable; the SSE contract exposes no token usage or provider pricing |
+| Constraint checks | 9 conservative runner expectation flags (6 confirmation-language, 3 refusal-language); dietary/allergen checks were marked `unverified` where the SSE result did not expose enough authoritative structure |
+| Checkout boundary | MCP confirm/place fail closed; trusted Commerce placement returned HTTP 201 in the local probe |
 
-When results exist, replace this table with the actual run details, the command or harness used, and the environment (model, commit, deployment target).
+The JSONL file is flushed after every intent so interrupted runs retain partial results. The runner never writes bearer or confirmation tokens. The checkout-boundary probe is `evals/m6_checkout_boundary.py` and writes `evals/results/m6-checkout-boundary.json`.
 
 ---
 
